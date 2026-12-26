@@ -11,6 +11,7 @@ from .history import check_chat, disappearing, normalize
 from .local import scratch
 from .media import SAFE_SUFFIXES, permitted
 from .picker import original
+from .presentation import display
 from .storage import Directory
 from .td import TelegramError
 
@@ -61,6 +62,8 @@ class Messenger:
         self.pending = None
         self.file = None
         self.uncertain = False
+        self.readonly = False
+        self.source = {}
 
     def upload(self, stream, size, ext):
         if not self.allow_send or self.uncertain or self.opened is None or self.pending:
@@ -307,6 +310,7 @@ class Messenger:
                 page = await self.api.call("getChatHistory", only_local=False, **args)
             raw = page["messages"]
         rows = {mid: {"restricted": True, "temporary": False} for mid in missing}
+        self.source = {}
         cursor = min(missing, default=0)
         for item in raw:
             if item["chat_id"] != cid:
@@ -330,15 +334,16 @@ class Messenger:
             if archived and (saved[mid]["text"] != m.text or saved[mid]["kind"] != m.kind):
                 rows[mid] = {"restricted": True, "temporary": False}
                 continue
-            if selected and not archived:
+            if selected and not archived and not self.readonly:
                 self.store.apply({"@type": "updateNewMessage", "message": item}, True)
+            self.source[mid] = item
             rows[mid] = dict(
                 id=mid,
                 text=saved[mid]["text"] if archived else m.text,
                 kind=m.kind,
                 date=m.sent,
                 out=m.outgoing,
-                reply=(item.get("reply_to") or {}).get("message_id"),
+                **display(m),
             )
         self.visible = {i for i, r in rows.items() if not r.get("restricted")}
         return {"rows": [rows[i] for i in sorted(rows)], "before": cursor, "quota": self.status()}

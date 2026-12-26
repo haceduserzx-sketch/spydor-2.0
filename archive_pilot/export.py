@@ -32,14 +32,21 @@ def timeline(db):
 
 def view(row):
     m = json.loads(row[0])
+    extra = m.get("details") or {}
     return SimpleNamespace(
         msg_id=m["mid"],
         sender_id=m["sender"],
         sender_info=str(m["sender"]),
         content=m["text"],
+        entities_json=json.dumps(extra.get("entities", [])),
+        reactions_json=json.dumps(extra.get("reactions", {})),
+        reply_to_msg_id=extra.get("reply"),
+        forward_json=json.dumps(extra.get("forward")) if extra.get("forward") else None,
         created_at=datetime.fromtimestamp(m["sent"], timezone.utc),
         outgoing=m["outgoing"],
         local_path=m.get("asset"),
+        preview=m.get("preview"),
+        avatar=m.get("avatar"),
         live_path=m.get("live_asset"),
         live_failure=m.get("live_failure"),
         attachment_status="файл недоступен" if m.get("failure") else "вложение не выбрано",
@@ -94,18 +101,24 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None, sta
                     put(path, text.encode())
                 else:
                     embed = {p: p for m in batch for p in (m.local_path, m.live_path) if p}
+                    for m in batch:
+                        if m.preview:
+                            embed[m.local_path] = m.preview
+                            embed["__converted__" + m.local_path] = m.preview
+                        if m.avatar:
+                            embed["__avatar__" + str(m.sender_id)] = m.avatar
                     html = build_html_export(title, batch, store.owner, embed_map=embed)
                     put(path, html.encode())
                 links.append(f'<li><a href="{path}">{title} ({len(batch)})</a></li>')
                 batch.clear()
 
             for body, chat in rows:
-                if current != chat or len(batch) >= store.plan.part:
+                if current != chat or len(batch) >= meta.get("page_size", store.plan.part):
                     flush()
                 current = chat
                 entry = view((body,))
-                for asset in (entry.local_path, entry.live_path):
-                    if not asset:
+                for asset in (entry.local_path, entry.live_path, entry.preview, entry.avatar):
+                    if not asset or asset in files:
                         continue
                     source = staged / asset
                     digest = sha256()
@@ -252,11 +265,16 @@ async def one_off(
     mode="html",
     linked=False,
     retryable=True,
+    options=None,
 ):
     if mode not in ("html", "media", "both", "txt"):
         raise ValueError("Выберите html, media, both или txt")
     if ids is not None:
-        if not ids or len(ids) > 100 or any(type(x) is not int or not 0 < x < 2**53 for x in ids):
+        if (
+            not ids
+            or len(ids) > (5000 if options else 100)
+            or any(type(x) is not int or not 0 < x < 2**53 for x in ids)
+        ):
             raise ValueError("Выберите от 1 до 100 ID сообщений")
         ids = sorted(set(ids))
     if linked and (not ids or len(ids) != 1):
@@ -281,7 +299,7 @@ async def one_off(
     client.handler = guard
     try:
         return await _stage_history(
-            client, store, destination, cid, start, end, ids, mode, linked, retryable
+            client, store, destination, cid, start, end, ids, mode, linked, retryable, options
         )
     finally:
         client.handler = previous
@@ -300,7 +318,9 @@ async def selected(client, store, cid, start, end, ids):
                 yield [raw], "page"
 
 
-async def _stage_history(client, store, destination, cid, start, end, ids, mode, linked, retryable):
+async def _stage_history(
+    client, store, destination, cid, start, end, ids, mode, linked, retryable, options
+):
     created = int(time.time())
     if end is None:
         end = created + 1
@@ -327,6 +347,7 @@ async def _stage_history(client, store, destination, cid, start, end, ids, mode,
         folder = base / "media"
         folder.mkdir()
         missing = {}
+        avatars = {}
         media_size = 0
         db = sqlite3.connect(tmp + "/staging.sqlite", check_same_thread=False)
         try:
@@ -337,11 +358,22 @@ async def _stage_history(client, store, destination, cid, start, end, ids, mode,
                 boundary |= note == "boundary"
                 items = []
                 for raw in pack_rows:
+                    if options:
+                        options.progress(count + skipped, "Проверка и получение файлов")
                     message = normalize(raw, linked=linked)
                     if not message or not await permitted(client, raw, linked=linked):
                         skipped += 1
                         continue
                     data = asdict(message)
+                    if options and mode in ("html", "both") and message.sender > 0:
+                        if message.sender not in avatars:
+                            avatar = await options.avatar(client, store, message.sender, base)
+                            if avatar:
+                                media_size += avatar.stat().st_size
+                            avatars[message.sender] = (
+                                avatar.relative_to(base).as_posix() if avatar else None
+                            )
+                        data["avatar"] = avatars[message.sender]
                     if mode in ("both", "media") and message.kind != "messageText":
                         file, failure = await stage(client, store, raw, folder)
                         if file:
@@ -349,6 +381,18 @@ async def _stage_history(client, store, destination, cid, start, end, ids, mode,
                                 raise PermissionError("Доступ к вложению отозван")
                             media_size += file.stat().st_size
                             data["asset"] = "media/" + file.name
+                            if (
+                                options
+                                and options.convert
+                                and mode == "both"
+                                and message.kind in ("messageSticker", "messageVoiceNote")
+                            ):
+                                from .convert import convert
+
+                                preview = await asyncio.to_thread(convert, file, store.plan)
+                                if preview != file:
+                                    data["preview"] = "media/" + preview.name
+                                    media_size += preview.stat().st_size
                         else:
                             missing[str(message.mid)] = failure
                             data["failure"] = failure
@@ -385,8 +429,13 @@ async def _stage_history(client, store, destination, cid, start, end, ids, mode,
             )
 
             def render():
+                if options:
+                    meta["page_size"] = options.page_size
+                    options.progress(count + skipped, "Упаковка и проверка SHA-256")
                 rows = db.execute("SELECT body,? FROM rows ORDER BY mid", (cid,))
-                estimate = size * 4 + (count // store.plan.part + 1) * 1_500_000
+                estimate = (
+                    size * 4 + (count // meta.get("page_size", store.plan.part) + 1) * 1_500_000
+                )
                 return pack(destination, store, rows, meta, estimate + media_size, staged=base)[0]
 
             worker = asyncio.create_task(asyncio.to_thread(render))

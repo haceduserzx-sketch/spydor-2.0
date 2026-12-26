@@ -1,0 +1,479 @@
+"""Маршрутизация закрытой беты. Субъект определяется только проверенным входом."""
+
+import asyncio
+import secrets
+import threading
+import time
+from pathlib import Path
+
+from .accounts import Account, audit, integer, line, notice, now
+from .convert import convert
+from .export import check_snapshot, snapshot
+from .gate import Gate
+from .history import check_chat, normalize
+from .jobs import Jobs, avatar, make_plan
+from .media import permitted, stage
+from .messenger import Messenger
+from .presentation import comparison
+from .storage import Directory
+
+
+class Portal:
+    def __init__(self, roster, profiles, token, root):
+        if set(roster.scopes) != set(profiles) or any(
+            uid != db.owner for uid, (_, db) in profiles.items()
+        ):
+            raise ValueError("Ожидается отдельный профиль каждого участника")
+        self.roster = roster
+        self.accounts = {k: Account(s) for k, (_, s) in profiles.items()}
+        self.gate = Gate(roster, self.accounts, token)
+        self.profiles = profiles
+        self.locks = {k: threading.RLock() for k in profiles}
+        self.views = {}
+        self.root = Path(root)
+        self.jobs = Jobs()
+        self.origin = None
+        self.heavy = threading.BoundedSemaphore(1)
+        self.mutex = threading.RLock()
+
+    def close(self):
+        self.jobs.close()
+        for app in self.views.values():
+            app.delivery.tickets.clear()
+
+    def login(self, raw):
+        token = self.gate.login(raw)
+        uid = self.gate.viewer(token)
+        with self.mutex:
+            for key, app in list(self.views.items()):
+                if app.actor == uid:
+                    app.delivery.tickets.clear()
+                    self.views.pop(key, None)
+            self.switch(token, uid)
+        return token
+
+    def switch(self, token, target):
+        actor = self.gate.viewer(token)
+        epoch = self.gate.subject(token, target)
+        api, store = self.profiles[target]
+        old = self.views.get(token)
+        if old:
+            if self.jobs.current.get(old, {}).get("running") or old.pending or old.uncertain:
+                raise ValueError("Завершите текущую операцию")
+            old.delivery.tickets.clear()
+            old.discard()
+        chats = {cid: str(cid) for cid in self.roster.scopes[target]}
+        app = Messenger(
+            api,
+            store,
+            chats,
+            self.root / secrets.token_hex(16),
+            actor == target and self.roster.send,
+        )
+        app.delivery.origin = self.origin
+        app.epoch = epoch
+        app.readonly = actor != target
+        app.actor = actor
+        app.plan = None
+        app.challenge = None
+        app.cache = {}
+        app.trusted_download = {}
+        app.reports = {}
+        self.views[token] = app
+        if app.readonly:
+            with store.tx() as db:
+                audit(db, actor, "diagnostics", target)
+                notice(db, "Администратор открыл ваш тестовый профиль в режиме диагностики")
+
+    def current(self, token):
+        app = self.views.get(token)
+        if (
+            not app
+            or self.gate.subject(token, app.store.owner) != app.epoch
+            or not getattr(app.api, "ready", True)
+        ):
+            raise PermissionError
+        return app
+
+    def find(self, token, path):
+        try:
+            app = self.current(token)
+            cid = app.trusted_download.get(path)
+            if cid and cid > 0:
+                self.gate.active(cid)
+            return app.delivery.find(path)
+        except (PermissionError, KeyError):
+            return None
+
+    def upload(self, token, stream, length, ext):
+        app = self.current(token)
+        if app.readonly:
+            raise PermissionError
+        with self.heavy, self.locks[app.store.owner]:
+            if self.current(token) is not app:
+                raise PermissionError
+            return app.upload(stream, length, ext)
+
+    def admin(self, uid, p):
+        if uid != self.roster.admin:
+            raise PermissionError
+        action = p["action"]
+        if action == "members":
+            entries = []
+            for key, acc in self.accounts.items():
+                state = acc.summary()
+                entries.append(
+                    dict(
+                        id=key,
+                        blocked=state["state"]["blocked"],
+                        expires=state["state"]["expires"],
+                        active=state["active"],
+                        discount=state["state"]["discount"],
+                        used=state["used"],
+                        limit=state["limit"],
+                    )
+                )
+            return {
+                "members": entries,
+                "active": sum(x["active"] for x in entries),
+                "blocked": sum(x["blocked"] for x in entries),
+            }
+        if action == "broadcast":
+            message = line(p["message"], 1000)
+            group = p["group"]
+            request = line(p["request"], 100)
+            picks = p.get("ids", [])
+            if (
+                group not in ("all", "active", "expired", "selected")
+                or not isinstance(picks, list)
+                or any(type(v) is not int or v not in self.accounts for v in picks)
+            ):
+                raise ValueError
+            sent = 0
+            for target, acc in self.accounts.items():
+                state = acc.state()
+                active = state["expires"] > now()
+                if (
+                    state["blocked"]
+                    or not state["notify"]
+                    or (group == "selected" and target not in picks)
+                    or (group == "active" and not active)
+                    or (group == "expired" and active)
+                ):
+                    continue
+                with acc.store.tx() as db:
+                    notice(db, message, "broadcast:" + request)
+                    sent += db.execute("SELECT changes()").fetchone()[0]
+            return dict(delivered=sent)
+        key = integer(p["target"], 1, 2**53 - 1)
+        self.accounts[key].manage(uid, p)
+        if p["op"] == "block":
+            for app in list(self.views.values()):
+                if key in (app.store.owner, app.actor):
+                    app.delivery.tickets.clear()
+                    state = self.jobs.current.get(app)
+                    if state:
+                        state["stop"].set()
+        return {"ok": True}
+
+    def request(self, token, p):
+        viewer = self.gate.viewer(token)
+        action = p["action"]
+        if action == "logout":
+            with self.gate.lock:
+                self.gate.sessions.pop(token, None)
+            return {}
+        if action == "switch":
+            with self.mutex:
+                self.switch(token, p["target"])
+            return {"ok": True}
+        if action in ("members", "manage", "broadcast"):
+            return self.admin(viewer, p)
+        app = self.current(token)
+        owner = app.store.owner
+        if p.get("scope", owner) != owner:
+            raise PermissionError
+        if action == "job":
+            return self.jobs.status(app)
+        if action == "stop":
+            self.jobs.current[app]["stop"].set()
+            return {}
+        if self.jobs.current.get(app, {}).get("running"):
+            raise ValueError("Дождитесь выгрузки")
+        with self.locks[owner]:
+            if self.current(token) is not app:
+                raise PermissionError
+            result = asyncio.run(self.handle(token, app, p))
+            if self.current(token) is not app:
+                raise PermissionError
+            return result
+
+    def check_scope(self, app, cid):
+        if type(cid) is not int or cid not in app.dialogs:
+            raise PermissionError
+        if cid > 0:
+            self.gate.active(cid)
+
+    async def handle(self, token, app, p):
+        op = p["action"]
+        uid = app.store.owner
+        acc = self.accounts[uid]
+        if app.readonly and op not in (
+            "list",
+            "open",
+            "history",
+            "preview",
+            "avatar",
+            "diagnose",
+            "read",
+        ):
+            raise PermissionError("Диагностика только для чтения")
+        if op == "list":
+            me = await app.api.call("getMe")
+            if me["id"] != uid:
+                raise PermissionError
+            prefs = acc.preferences()
+            dialogs = []
+            for cid in app.dialogs:
+                try:
+                    self.check_scope(app, cid)
+                    chat = await check_chat(app.api, cid)
+                except PermissionError:
+                    continue
+                title = chat.get("title") or str(cid)
+                app.dialogs[cid] = title
+                prefs_row = prefs.get(cid, {})
+                dialogs.append(
+                    dict(
+                        id=cid,
+                        title=prefs_row.get("title") or title,
+                        original=title,
+                        hidden=bool(prefs_row.get("hidden")) and not app.readonly,
+                    )
+                )
+            return dict(
+                dialogs=dialogs,
+                owner=uid,
+                actor=app.actor,
+                name=me.get("first_name", ""),
+                send=app.allow_send and not app.uncertain,
+                quota=app.status(),
+                demo=False,
+                readonly=app.readonly,
+                admin=app.actor == self.roster.admin,
+            )
+        if op == "profile":
+            return acc.summary()
+        if op == "settings":
+            acc.settings(p)
+            return acc.summary()
+        if op == "seen":
+            with app.store.tx() as db:
+                db.execute("UPDATE inbox SET seen=1")
+            return {}
+        if op == "trial":
+            acc.trial(await app.api.call("getMe"))
+            return acc.summary()
+        if op == "refer":
+            acc.referral(self.accounts[integer(p["inviter"], 1, 2**53 - 1)])
+            return acc.summary()
+        if op == "quote":
+            return acc.quote(p["product"])
+        if op == "checkout":
+            if acc.checkout(p):
+                admin = self.accounts[self.roster.admin]
+                if admin.state()["payment_notice"]:
+                    with admin.store.tx() as db:
+                        notice(db, f"Тестовая покупка · {uid} · {p['stars']} XTR")
+            return acc.summary()
+        if op == "retry":
+            plan = self.jobs.load(app)
+            if not plan:
+                raise ValueError("Нет плана")
+            cid = plan["chat"]
+        else:
+            cid = p["chat"]
+        self.check_scope(app, cid)
+        if op == "alias":
+            acc.customize(cid, p["title"], p["hidden"])
+            return {}
+        if op in ("plan", "run", "retry"):
+            if op == "plan":
+                app.plan = await make_plan(app, cid, p)
+                return {k: app.plan[k] for k in ("parts", "estimate", "page")} | {
+                    "total": len(app.plan["ids"])
+                }
+            if op == "run":
+                plan = app.plan
+                if not plan or plan["chat"] != cid or time.time() - plan["created"] > 600:
+                    raise ValueError
+                lo = integer(p["first"], 1, plan["parts"])
+                hi = integer(p["last"], lo, plan["parts"])
+                plan = dict(plan, ids=plan["ids"][(lo - 1) * plan["page"] : hi * plan["page"]])
+                app.plan = None
+
+            def guard():
+                if self.current(token) is not app:
+                    raise PermissionError
+                self.check_scope(app, cid)
+
+            return self.jobs.start(app, plan, self.locks[uid], guard)
+        if op in ("snapshot", "clean", "reset", "forget"):
+            return await self.archive(app, p)
+        if op in ("avatar", "preview", "diagnose", "react"):
+            return await self.material(app, p)
+        if op == "read" and app.readonly:
+            return {}
+        if op == "open" and app.readonly:
+            await check_chat(app.api, cid)
+            app.opened = cid
+            return await app.history(cid, {})
+        if op == "export":
+            with self.heavy:
+                result = await app.dispatch(p)
+                app.trusted_download[result["file"]["url"].removeprefix(self.origin)] = cid
+                return result
+        return await app.dispatch(p)
+
+    async def material(self, app, p):
+        cid = p["chat"]
+        chat = await check_chat(app.api, cid)
+        if app.opened != cid:
+            raise PermissionError
+        if p["action"] == "avatar" and p.get("mid") is None:
+            photo = (chat.get("photo") or {}).get("small")
+            if not photo or not 0 < photo["size"] <= 512000:
+                return {}
+            folder = app.dest.root / "chat"
+            folder.mkdir(exist_ok=True)
+            path = folder / f"{cid}.jpg"
+            if not path.exists():
+                path, _ = await stage(
+                    app.api, app.store, dict(id=cid, content={}), folder, override=(photo, "jpg")
+                )
+            return self.ticket(app, path, cid)
+        mid = integer(p["mid"], 1, 2**53 - 1)
+        if mid not in app.visible:
+            raise PermissionError
+        raw = await app.api.call("getMessage", chat_id=cid, message_id=mid)
+        if raw["id"] != mid or raw["chat_id"] != cid or not await permitted(app.api, raw):
+            raise PermissionError
+        m = normalize(raw)
+        if p["action"] == "diagnose":
+            if app.actor != self.roster.admin:
+                raise PermissionError
+            with app.store.tx() as db:
+                audit(db, app.actor, "compare", cid)
+            return comparison(raw, m)
+        if p["action"] == "react":
+            if (
+                app.readonly
+                or not app.allow_send
+                or p["emoji"] not in ("👍", "❤️", "🔥", "😂", "👏", "👎")
+            ):
+                raise PermissionError
+            kw = dict(
+                chat_id=cid,
+                message_id=mid,
+                reaction_type={"@type": "reactionTypeEmoji", "emoji": p["emoji"]},
+            )
+            if p.get("remove") is True:
+                await app.api.call("removeMessageReaction", **kw)
+            else:
+                await app.api.call(
+                    "addMessageReaction", is_big=False, update_recent_reactions=True, **kw
+                )
+            return {}
+        if p["action"] == "avatar":
+            path = await avatar(app.api, app.store, m.sender, app.dest.root)
+            return self.ticket(app, path, cid)
+        live = p.get("live") is True
+        if live and not (m.kind == "messagePhoto" and raw["content"].get("video")):
+            raise ValueError
+        key = (cid, mid, m.edited, live)
+        path = app.cache.get(key)
+        if not path or not path.exists():
+            with self.heavy:
+                folder = app.dest.root / secrets.token_hex(12)
+                folder.mkdir()
+                path, reason = await stage(app.api, app.store, raw, folder, live=live)
+                if not path:
+                    raise ValueError("Файл недоступен")
+                if not await permitted(app.api, raw):
+                    path.unlink(missing_ok=True)
+                    raise PermissionError
+                if m.kind in ("messageSticker", "messageVoiceNote"):
+                    preview = convert(path, app.store.plan)
+                    if path != preview:
+                        path.unlink()
+                        path = preview
+                app.cache[key] = path
+        return self.ticket(app, path, cid)
+
+    def ticket(self, app, path, cid):
+        if not path:
+            return {}
+        if path.parent != app.dest.root:
+            target = app.dest.root / (secrets.token_hex(16) + path.suffix)
+            if path in app.trusted_download and app.trusted_download[path].exists():
+                target = app.trusted_download[path]
+            else:
+                import os
+
+                os.link(path, target)
+                app.trusted_download[path] = target
+            path = target
+        result = app.delivery.issue(app.store.owner, path, 300)
+        app.trusted_download[result["url"].removeprefix(self.origin)] = cid
+        return result
+
+    async def archive(self, app, p):
+        from .store import Store
+
+        store = app.store
+        cid = p["chat"]
+        op = p["action"]
+        if op == "reset":
+            with store.tx() as db:
+                db.execute("DELETE FROM aliases")
+            return {}
+        if op == "forget":
+            if not p.get("confirm"):
+                app.challenge = (
+                    cid,
+                    secrets.token_hex(18),
+                    time.monotonic() + 60,
+                    app.status()["used"],
+                    store.status()["generation"],
+                )
+                return {"challenge": app.challenge[1]}
+            challenge = app.challenge
+            app.challenge = None
+            if (
+                not challenge
+                or challenge[0] != cid
+                or challenge[1] != p["confirm"]
+                or time.monotonic() > challenge[2]
+            ):
+                raise PermissionError
+            with store.tx() as db:
+                if store.quota(db)["generation"] != challenge[4]:
+                    raise PermissionError
+                Store.purge_chat(db, cid)
+                db.execute("DELETE FROM aliases WHERE chat=?", (cid,))
+                audit(db, app.actor, "privacy_delete", cid)
+            store.compact()
+            return app.status()
+        destination = Directory(store.root.parent / ("verified-" + str(store.owner)), store.plan)
+        with store.tx() as db:
+            chats = [r[0] for r in db.execute("SELECT DISTINCT chat FROM heads")]
+        for chat in chats:
+            self.check_scope(app, chat)
+            await check_chat(app.api, chat)
+        if op == "clean":
+            return check_snapshot(store, destination, p["name"], confirm=line(p["digest"], 64))
+        with self.heavy:
+            name = snapshot(store, destination)
+            proof = check_snapshot(store, destination, name)
+            file = self.ticket(app, destination.path(name), cid)
+        return {"file": file, "name": name, **proof}

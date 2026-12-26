@@ -87,9 +87,9 @@ def copy_original(source, target, size, store):
             raise ValueError("Вложение изменилось")
 
 
-async def stage(client, store, raw, folder, *, live=False):
+async def stage(client, store, raw, folder, *, live=False, override=None):
     content = raw["content"]
-    info = (
+    info = override or (
         attachment({"@type": "messageVideo", "video": content["video"]})
         if live
         else attachment(content)

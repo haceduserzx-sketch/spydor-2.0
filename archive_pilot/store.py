@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .history import Message, normalize
+from .presentation import entities, reactions
 
 
 def encode(value):
@@ -225,7 +226,9 @@ class Store:
                     ).fetchone()
                 ):
                     return
-                if old and history and msg.edited <= head["edited"]:
+                if old and history and msg.edited < head["edited"]:
+                    return
+                if old and history and msg.edited == head["edited"] and old.details == msg.details:
                     return
                 if old and msg.edited < head["edited"]:
                     return
@@ -242,6 +245,15 @@ class Store:
                 return
             if kind == "updateMessageEdited" and update["edit_date"] > head["edited"]:
                 return self.record(db, cid, mid, "edited", None, update["edit_date"])
+            if kind == "updateMessageInteractionInfo":
+                extra = dict(old.details or {})
+                extra["reactions"] = reactions(update.get("interaction_info"))
+                if not extra["reactions"]:
+                    extra.pop("reactions")
+                if extra != (old.details or {}):
+                    return self.record(
+                        db, cid, mid, "reactions", replace(old, details=extra or None), None
+                    )
             if kind == "updateMessageContent":
                 data = update["new_content"]
                 if data.get("is_secret") or data["@type"] not in {
@@ -258,7 +270,14 @@ class Store:
                     self.hide(db, cid, mid, "restricted")
                     return
                 text = data.get("text", data.get("caption", {})).get("text", "")
-                changed = replace(old, text=text, kind=data["@type"], edited=0)
+                extra = dict(old.details or {})
+                extra.pop("entities", None)
+                spans = entities(data.get("text") or data.get("caption") or {})
+                if spans:
+                    extra["entities"] = spans
+                changed = replace(
+                    old, text=text, kind=data["@type"], edited=0, details=extra or None
+                )
                 if changed != replace(old, edited=0):
                     return self.record(db, cid, mid, "content", changed, None)
 

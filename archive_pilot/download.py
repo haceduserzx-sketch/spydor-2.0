@@ -3,11 +3,15 @@
 import json
 import re
 import secrets
+import sqlite3
 import ssl
+import threading
 import time
 from contextlib import contextmanager
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socketserver import ThreadingMixIn
 from threading import Thread
 
 
@@ -56,27 +60,80 @@ class Delivery:
 
 
 @contextmanager
-def serve(delivery, cert, key, selector=None, *, messenger=None):
+def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, port=0, origin=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass  # Не журналировать токен ссылки.
 
-        def reply(self, code, data=b"", mime="text/plain; charset=utf-8"):
+        def reply(self, code, data=b"", mime="text/plain; charset=utf-8", cookie=None):
             self.send_response(code)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+                (
+                    "default-src 'self'; script-src 'self' https://telegram.org; style-src 'unsafe-inline'; frame-ancestors https://web.telegram.org; base-uri 'none'"
+                    if portal
+                    else "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+                ),
             )
+            if cookie:
+                self.send_header(
+                    "Set-Cookie",
+                    f"__Host-spydor={cookie}; Path=/; Max-Age=1800; Secure; HttpOnly; SameSite=Strict",
+                )
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(data)
 
+        def session(self):
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get("__Host-spydor")
+            return cookie.value if cookie else ""
+
+        def beta_post(self):
+            if self.headers.get("Origin") != delivery.origin or self.path not in (
+                "/session",
+                "/select",
+                "/upload",
+            ):
+                return self.reply(403)
+            if (
+                self.headers.get("Transfer-Encoding")
+                or len(self.headers.get_all("Content-Length", [])) != 1
+            ):
+                return self.reply(400)
+            try:
+                size = int(self.headers["Content-Length"])
+                cookie = None
+                if self.path == "/upload":
+                    result = portal.upload(
+                        self.session(), self.rfile, size, self.headers.get("X-Extension", "")
+                    )
+                else:
+                    if not 0 < size <= 65536:
+                        return self.reply(413)
+                    data = json.loads(self.rfile.read(size))
+                    if not isinstance(data, dict):
+                        return self.reply(400)
+                    if self.path == "/session":
+                        cookie = portal.login(data["initData"])
+                        result = {"ok": True}
+                    else:
+                        result = portal.request(self.session(), data)
+                return self.reply(200, json.dumps(result).encode(), "application/json", cookie)
+            except PermissionError:
+                return self.reply(403)
+            except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                return self.reply(400)
+            except (sqlite3.Error, RuntimeError, OSError):
+                return self.reply(503)
+
         def do_POST(self):
+            if portal:
+                return self.beta_post()
             upload = messenger and self.path == "/upload"
             if not upload and (not selector or self.path != "/select"):
                 return self.reply(404)
@@ -119,6 +176,21 @@ def serve(delivery, cert, key, selector=None, *, messenger=None):
             self.do_GET()
 
         def do_GET(self):
+            if portal and self.path in ("/", "/beta.js", "/messenger.js", "/download.js"):
+                web = Path(__file__).parent / "web"
+                if self.path == "/":
+                    page = (
+                        (web / "messenger.html")
+                        .read_text("utf8")
+                        .replace(
+                            "<head>",
+                            '<head><script src="https://telegram.org/js/telegram-web-app.js?65"></script><script defer src="/beta.js"></script>',
+                        )
+                    )
+                    return self.reply(200, page.encode(), "text/html; charset=utf-8")
+                return self.reply(
+                    200, (web / self.path[1:]).read_bytes(), "text/javascript; charset=utf-8"
+                )
             if messenger and self.path in ("/", "/messenger.js"):
                 name, mime = (
                     ("messenger.html", "text/html")
@@ -141,7 +213,7 @@ def serve(delivery, cert, key, selector=None, *, messenger=None):
                     (Path(__file__).parent / "web" / filename).read_bytes(),
                     mime + "; charset=utf-8",
                 )
-            item = delivery.find(self.path)
+            item = portal.find(self.session(), self.path) if portal else delivery.find(self.path)
             if not item:
                 return self.reply(404)
             path, size, etag = item
@@ -164,8 +236,26 @@ def serve(delivery, cert, key, selector=None, *, messenger=None):
                     source.seek(first)
                     length = last - first + 1
                     self.send_response(206 if partial else 200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+                    mime = (
+                        {
+                            ".jpg": "image/jpeg",
+                            ".gif": "image/gif",
+                            ".webp": "image/webp",
+                            ".webm": "video/webm",
+                            ".mp4": "video/mp4",
+                            ".mov": "video/quicktime",
+                            ".mp3": "audio/mpeg",
+                            ".ogg": "audio/ogg",
+                            ".m4a": "audio/mp4",
+                        }.get(path.suffix)
+                        if portal and not path.name.startswith("original-")
+                        else None
+                    )
+                    self.send_header("Content-Type", mime or "application/octet-stream")
+                    disposition = "inline" if mime else "attachment"
+                    self.send_header(
+                        "Content-Disposition", f'{disposition}; filename="{path.name}"'
+                    )
                     self.send_header("Access-Control-Allow-Origin", "https://web.telegram.org")
                     self.send_header("Cache-Control", "private, no-store")
                     self.send_header("X-Content-Type-Options", "nosniff")
@@ -178,6 +268,8 @@ def serve(delivery, cert, key, selector=None, *, messenger=None):
                     if self.command == "HEAD":
                         return
                     while length:
+                        if portal and not portal.find(self.session(), self.path):
+                            return
                         block = source.read(min(length, 256 * 1024))
                         if not block:
                             break
@@ -196,8 +288,28 @@ def serve(delivery, cert, key, selector=None, *, messenger=None):
             sock.settimeout(15)
             return tls.wrap_socket(sock, server_side=True), addr
 
-    with Local(("127.0.0.1", 0), Handler) as server:
-        delivery.origin = f"https://127.0.0.1:{server.server_port}"
+    class Limited(ThreadingMixIn, Local):
+        slots = threading.BoundedSemaphore(8)
+
+        def process_request(self, request, address):
+            if not self.slots.acquire(False):
+                self.shutdown_request(request)
+                return
+            super().process_request(request, address)
+
+        def process_request_thread(self, request, address):
+            try:
+                super().process_request_thread(request, address)
+            finally:
+                self.slots.release()
+
+        def handle_error(self, request, client_address):
+            pass
+
+    with (Limited if portal else Local)(("127.0.0.1", port), Handler) as server:
+        delivery.origin = origin or f"https://127.0.0.1:{server.server_port}"
+        if portal:
+            portal.origin = delivery.origin
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:

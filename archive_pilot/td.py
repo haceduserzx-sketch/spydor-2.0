@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from getpass import getpass
 from pathlib import Path
 
@@ -23,6 +24,7 @@ class TelegramError(RuntimeError):
 class Native:
     # При Ctrl+C предыдущий вызов в рабочем потоке может ещё ждать ответа.
     _receiver = threading.Lock()
+    _mailboxes = {}
 
     def __init__(self):
         import tdjson
@@ -31,18 +33,35 @@ class Native:
         tdjson.td_execute(
             json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 0}).encode()
         )
-        self.id = tdjson.td_create_client_id()
+        with self._receiver:
+            self.id = tdjson.td_create_client_id()
+            self._mailboxes[self.id] = deque()
 
     def send(self, data):
         self.lib.td_send(self.id, json.dumps(data).encode())
 
-    def receive(self):
+    def receive(self, timeout=0.2):
         with self._receiver:
-            raw = self.lib.td_receive(0.2)
-        if raw:
-            obj = json.loads(raw)
-            if obj.get("@client_id") == self.id:
-                return obj
+            inbox = self._mailboxes[self.id]
+            if inbox:
+                return inbox.popleft()
+            raw = self.lib.td_receive(timeout)
+            if raw:
+                obj = json.loads(raw)
+                dest = obj.get("@client_id")
+                if dest == self.id:
+                    return obj
+                if dest in self._mailboxes:
+                    other = self._mailboxes[dest]
+                    if len(other) >= 512:
+                        raise RuntimeError(
+                            "Переполнение очереди обновлений. Нужна повторная сверка"
+                        )
+                    other.append(obj)
+
+    def release(self):
+        with self._receiver:
+            self._mailboxes.pop(self.id, None)
 
 
 def parameters(root: Path):
@@ -96,8 +115,12 @@ class Client:
         self.ready = False
         self.cooldown = 0
 
-    async def poll(self):
-        obj = await asyncio.to_thread(self.wire.receive)
+    async def poll(self, *, immediate=False):
+        obj = (
+            await asyncio.to_thread(self.wire.receive, 0.0)
+            if immediate
+            else await asyncio.to_thread(self.wire.receive)
+        )
         if not obj:
             return
         kind = obj["@type"]
@@ -107,6 +130,8 @@ class Client:
             self.state = obj["authorization_state"]
             self.state_no += 1
             self.closed = self.state["@type"] == "authorizationStateClosed"
+            if self.closed and isinstance(self.wire, Native):
+                self.wire.release()
             if self.ready and self.state["@type"] != "authorizationStateReady":
                 self.ready = False
                 raise RuntimeError("Сессия отозвана или закрыта")

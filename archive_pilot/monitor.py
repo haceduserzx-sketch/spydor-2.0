@@ -19,6 +19,7 @@ async def watch(client, store, export, seconds=0, interval=120):
     kinds = {
         "updateNewMessage",
         "updateMessageEdited",
+        "updateMessageInteractionInfo",
         "updateMessageContent",
         "updateMessageEphemeralContent",
         "updateDeleteMessages",

@@ -3,6 +3,7 @@
 import time
 from dataclasses import dataclass
 
+from .presentation import details
 from .td import TelegramError
 
 
@@ -20,6 +21,7 @@ class Message:
     outgoing: bool
     kind: str
     text: str
+    details: dict | None = None
 
 
 def allowed_chat(chat):
@@ -47,8 +49,13 @@ async def check_chat(client, cid, *, linked=False):
         chat.get("has_protected_content") or chat.get("message_auto_delete_time")
     ):
         raise ProtectedChat("Диалог защищён или настроено автоудаление")
+    typ = chat.get("type", {})
+    group_ok = cid in getattr(client, "approved_groups", ()) and (
+        typ.get("@type") == "chatTypeBasicGroup"
+        or (typ.get("@type") == "chatTypeSupergroup" and typ.get("is_channel") is False)
+    )
     if (
-        linked
+        (linked or group_ok)
         and chat["id"] == cid
         and chat.get("has_protected_content") is False
         and chat.get("message_auto_delete_time") == 0
@@ -121,6 +128,7 @@ def normalize(raw, *, linked=False):
         raw["is_outgoing"],
         t,
         text,
+        details(raw) or None,
     )
 
 
