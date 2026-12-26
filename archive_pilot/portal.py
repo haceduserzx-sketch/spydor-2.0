@@ -1,7 +1,10 @@
 """Маршрутизация закрытой беты. Субъект определяется только проверенным входом."""
 
 import asyncio
+import os
 import secrets
+import shutil
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -11,8 +14,9 @@ from .convert import convert
 from .export import check_snapshot, snapshot
 from .gate import Gate
 from .history import check_chat, normalize
-from .jobs import Jobs, avatar, make_plan
-from .media import permitted, stage
+from .issued import periods, reissue
+from .jobs import Jobs, avatar, day, make_plan
+from .media import permitted, stage, sticker_thumbnail
 from .messenger import Messenger
 from .presentation import comparison
 from .storage import Directory
@@ -35,11 +39,73 @@ class Portal:
         self.origin = None
         self.heavy = threading.BoundedSemaphore(1)
         self.mutex = threading.RLock()
+        self.retired = set()
 
     def close(self):
         self.jobs.close()
         for app in self.views.values():
             app.delivery.tickets.clear()
+
+    def retire(self, app):
+        app.delivery.tickets.clear()
+        self.retired.add(app)
+        if app in self.jobs.current:
+            self.jobs.current[app]["stop"].set()
+
+    def sweep(self):
+        """Отзыв ссылок немедленный, уборка — под блокировкой владельца."""
+        with self.mutex:
+            for token, app in list(self.views.items()):
+                try:
+                    self.current(token)
+                except PermissionError:
+                    self.retire(app)
+                    self.views.pop(token, None)
+            for app in list(self.retired) + list(self.views.values()):
+                guard = self.locks[app.store.owner]
+                if not guard.acquire(False):
+                    continue
+                try:
+                    if self.jobs.current.get(app, {}).get("running") or app.uncertain:
+                        continue
+                    folder = app.dest.root
+                    if folder.is_symlink() or folder.resolve().parent != self.root.resolve():
+                        continue
+                    if app in self.retired:
+                        if folder.exists():
+                            shutil.rmtree(folder)
+                        self.jobs.current.pop(app, None)
+                        self.retired.discard(app)
+                        continue
+                    keep = set()
+                    for url, record in list(app.delivery.tickets.items()):
+                        if record[1] <= time.monotonic():
+                            app.delivery.tickets.pop(url, None)
+                            app.trusted_download.pop(url, None)
+                        else:
+                            keep.add(record[0])
+                    if app.pending and app.pending[1] <= time.monotonic():
+                        app.discard()
+                    if app.file:
+                        keep.add(app.file[1])
+                    for source, target in list(app.trusted_download.items()):
+                        if isinstance(source, Path):
+                            if target in keep:
+                                keep.add(source)
+                            else:
+                                app.trusted_download.pop(source, None)
+                    for path in folder.rglob("*"):
+                        if (
+                            path.is_file()
+                            and path not in keep
+                            and path.resolve().is_relative_to(folder)
+                        ):
+                            path.unlink(missing_ok=True)
+                    app.cache = {k: v for k, v in app.cache.items() if v in keep}
+                except OSError:
+                    continue  # Файл ещё открыт загрузчиком. Повторить на следующем проходе.
+                finally:
+                    guard.release()
 
     def login(self, raw):
         token = self.gate.login(raw)
@@ -47,7 +113,7 @@ class Portal:
         with self.mutex:
             for key, app in list(self.views.items()):
                 if app.actor == uid:
-                    app.delivery.tickets.clear()
+                    self.retire(app)
                     self.views.pop(key, None)
             self.switch(token, uid)
         return token
@@ -60,8 +126,7 @@ class Portal:
         if old:
             if self.jobs.current.get(old, {}).get("running") or old.pending or old.uncertain:
                 raise ValueError("Завершите текущую операцию")
-            old.delivery.tickets.clear()
-            old.discard()
+            self.retire(old)
         chats = {cid: str(cid) for cid in self.roster.scopes[target]}
         app = Messenger(
             api,
@@ -78,7 +143,6 @@ class Portal:
         app.challenge = None
         app.cache = {}
         app.trusted_download = {}
-        app.reports = {}
         self.views[token] = app
         if app.readonly:
             with store.tx() as db:
@@ -99,17 +163,32 @@ class Portal:
         try:
             app = self.current(token)
             cid = app.trusted_download.get(path)
-            if cid and cid > 0:
-                self.gate.active(cid)
+            for subject in cid if isinstance(cid, tuple) else (cid,):
+                if subject and subject > 0:
+                    self.gate.active(subject)
             return app.delivery.find(path)
         except (PermissionError, KeyError):
             return None
+
+    def streaming(self, token, path):
+        # Полная проверка прав при GET и возобновлении. Во время чтения отзыв
+        # удаляет сессию либо билет синхронно, без SQL-запроса на каждые 256 КиБ.
+        with self.gate.lock:
+            session = self.gate.sessions.get(token)
+            app = self.views.get(token)
+            ticket = app.delivery.tickets.get(path) if app else None
+            return bool(
+                session
+                and ticket
+                and getattr(app.api, "ready", True)
+                and time.monotonic() < min(session[2], ticket[1])
+            )
 
     def upload(self, token, stream, length, ext):
         app = self.current(token)
         if app.readonly:
             raise PermissionError
-        with self.heavy, self.locks[app.store.owner]:
+        with self.locks[app.store.owner], self.heavy:
             if self.current(token) is not app:
                 raise PermissionError
             return app.upload(stream, length, ext)
@@ -169,7 +248,7 @@ class Portal:
         self.accounts[key].manage(uid, p)
         if p["op"] == "block":
             for app in list(self.views.values()):
-                if key in (app.store.owner, app.actor):
+                if key in (app.store.owner, app.actor) or key in app.dialogs:
                     app.delivery.tickets.clear()
                     state = self.jobs.current.get(app)
                     if state:
@@ -185,7 +264,8 @@ class Portal:
             return {}
         if action == "switch":
             with self.mutex:
-                self.switch(token, p["target"])
+                with self.locks[self.views[token].store.owner]:
+                    self.switch(token, p["target"])
             return {"ok": True}
         if action in ("members", "manage", "broadcast"):
             return self.admin(viewer, p)
@@ -193,6 +273,8 @@ class Portal:
         owner = app.store.owner
         if p.get("scope", owner) != owner:
             raise PermissionError
+        if action == "ping":
+            return {"ok": True}
         if action == "job":
             return self.jobs.status(app)
         if action == "stop":
@@ -263,7 +345,7 @@ class Portal:
                 admin=app.actor == self.roster.admin,
             )
         if op == "profile":
-            return acc.summary()
+            return acc.summary() | {"receipts": app.store.status()["receipts"]}
         if op == "settings":
             acc.settings(p)
             return acc.summary()
@@ -300,13 +382,15 @@ class Portal:
         if op in ("plan", "run", "retry"):
             if op == "plan":
                 app.plan = await make_plan(app, cid, p)
-                return {k: app.plan[k] for k in ("parts", "estimate", "page")} | {
+                return {k: app.plan[k] for k in ("parts", "estimate", "page", "boundary")} | {
                     "total": len(app.plan["ids"])
                 }
             if op == "run":
                 plan = app.plan
                 if not plan or plan["chat"] != cid or time.time() - plan["created"] > 600:
                     raise ValueError
+                if plan.get("boundary") and p.get("accept_partial") is not True:
+                    raise ValueError("Требуется подтверждение неполной истории")
                 lo = integer(p["first"], 1, plan["parts"])
                 hi = integer(p["last"], lo, plan["parts"])
                 plan = dict(plan, ids=plan["ids"][(lo - 1) * plan["page"] : hi * plan["page"]])
@@ -318,7 +402,7 @@ class Portal:
                 self.check_scope(app, cid)
 
             return self.jobs.start(app, plan, self.locks[uid], guard)
-        if op in ("snapshot", "clean", "reset", "forget"):
+        if op in ("snapshot", "clean", "reset", "forget", "archives", "copy", "latest"):
             return await self.archive(app, p)
         if op in ("avatar", "preview", "diagnose", "react"):
             return await self.material(app, p)
@@ -364,7 +448,17 @@ class Portal:
                 raise PermissionError
             with app.store.tx() as db:
                 audit(db, app.actor, "compare", cid)
-            return comparison(raw, m)
+            report = comparison(raw, m)
+            if m.kind != "messageText":
+                from .media import attachment
+
+                entry = attachment(raw["content"])
+                report["source"]["bytes"] = entry[0].get("size", 0) if entry else None
+                report["processed"]["extension"] = entry[1] if entry else None
+                report["processed"]["live_photo"] = bool(
+                    raw["content"].get("video") and m.kind == "messagePhoto"
+                )
+            return report
         if p["action"] == "react":
             if (
                 app.readonly
@@ -407,6 +501,11 @@ class Portal:
                     if path != preview:
                         path.unlink()
                         path = preview
+                    elif path.suffix == ".tgs":
+                        thumb = await sticker_thumbnail(app.api, app.store, raw, folder)
+                        if thumb:
+                            path.unlink()
+                            path = thumb
                 app.cache[key] = path
         return self.ticket(app, path, cid)
 
@@ -418,8 +517,6 @@ class Portal:
             if path in app.trusted_download and app.trusted_download[path].exists():
                 target = app.trusted_download[path]
             else:
-                import os
-
                 os.link(path, target)
                 app.trusted_download[path] = target
             path = target
@@ -462,9 +559,30 @@ class Portal:
                 Store.purge_chat(db, cid)
                 db.execute("DELETE FROM aliases WHERE chat=?", (cid,))
                 audit(db, app.actor, "privacy_delete", cid)
-            store.compact()
-            return app.status()
+            app.delivery.tickets.clear()
+            try:
+                store.compact()
+            except (OSError, sqlite3.Error):
+                return app.status() | {"compacted": False}
+            return app.status() | {"compacted": True}
         destination = Directory(store.root.parent / ("verified-" + str(store.owner)), store.plan)
+        if op == "archives":
+            return periods(store, destination, cid, day(p["start"]), day(p["end"]) + 86400)
+        if op == "copy":
+            with store.tx() as db:
+                # Снимок может содержать несколько чатов. Учитывать всю исходную область.
+                issued = tuple(
+                    r[0]
+                    for r in db.execute(
+                        "SELECT DISTINCT chat FROM issued WHERE name=?", (p["name"],)
+                    )
+                )
+            if cid not in issued:
+                raise PermissionError
+            for other in issued:
+                self.check_scope(app, other)
+                await check_chat(app.api, other)
+            return {"file": self.ticket(app, reissue(store, destination, p["name"]), issued)}
         with store.tx() as db:
             chats = [r[0] for r in db.execute("SELECT DISTINCT chat FROM heads")]
         for chat in chats:
@@ -473,7 +591,7 @@ class Portal:
         if op == "clean":
             return check_snapshot(store, destination, p["name"], confirm=line(p["digest"], 64))
         with self.heavy:
-            name = snapshot(store, destination)
+            name = p["name"] if op == "latest" else snapshot(store, destination)
             proof = check_snapshot(store, destination, name)
-            file = self.ticket(app, destination.path(name), cid)
+            file = self.ticket(app, destination.path(name), tuple(chats))
         return {"file": file, "name": name, **proof}

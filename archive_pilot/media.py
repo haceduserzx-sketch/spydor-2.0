@@ -87,6 +87,22 @@ def copy_original(source, target, size, store):
             raise ValueError("Вложение изменилось")
 
 
+async def sticker_thumbnail(client, store, raw, folder):
+    thumb = raw["content"].get("sticker", {}).get("thumbnail") or {}
+    ext = {
+        "thumbnailFormatJpeg": "jpg",
+        "thumbnailFormatWebp": "webp",
+        "thumbnailFormatPng": "png",
+    }.get((thumb.get("format") or {}).get("@type"))
+    file = thumb.get("file")
+    if not ext or not file or not 0 < file.get("size", 0) <= 512000:
+        return
+    directory = folder / "thumbs"
+    directory.mkdir(exist_ok=True)
+    target, _ = await stage(client, store, raw, directory, override=(file, ext))
+    return target
+
+
 async def stage(client, store, raw, folder, *, live=False, override=None):
     content = raw["content"]
     info = override or (

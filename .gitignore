@@ -11,6 +11,8 @@ __pycache__/
 !archive_pilot/web/messenger.html
 *.pem
 *.key
+roster.toml
+*.private.toml
 downloads/
 var/
 .pytest_cache/

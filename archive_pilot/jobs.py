@@ -48,12 +48,38 @@ async def make_plan(app, cid, p):
     if mode not in ("both", "media", "txt", "html"):
         raise ValueError
     chosen = {}
+    boundary = False
+    filter_type = p.get("filter", "all")
+    if filter_type not in (
+        "all",
+        "text",
+        "photo",
+        "video",
+        "audio",
+        "file",
+        "sticker",
+        "animation",
+    ):
+        raise ValueError
 
     async def add(raw):
         if raw["chat_id"] != cid:
             raise PermissionError
         m = normalize(raw)
         if not m or not await permitted(app.api, raw):
+            return
+        category = {
+            "messageText": "text",
+            "messagePhoto": "photo",
+            "messageVideo": "video",
+            "messageVideoNote": "video",
+            "messageAudio": "audio",
+            "messageVoiceNote": "audio",
+            "messageDocument": "file",
+            "messageSticker": "sticker",
+            "messageAnimation": "animation",
+        }[m.kind]
+        if filter_type not in ("all", category) or (mode == "media" and category == "text"):
             return
         details = attachment(raw["content"]) if mode in ("media", "both") else None
         size = details[0].get("size", 0) if details else 0
@@ -69,7 +95,7 @@ async def make_plan(app, cid, p):
             raise ValueError
         async for group, note in pages(app.api, cid, start, end, app.store.plan.max_pages):
             if note == "boundary":
-                raise RuntimeError("Не подтверждена граница истории")
+                boundary = True
             for raw in group:
                 await add(raw)
     else:
@@ -93,6 +119,7 @@ async def make_plan(app, cid, p):
         ids=ids,
         parts=parts,
         estimate=estimate,
+        boundary=boundary,
         page=limit,
         format=mode,
         convert=p.get("convert") is True,
@@ -163,6 +190,7 @@ class Jobs:
         class Options:
             page_size = plan["page"]
             convert = plan["convert"]
+            boundary = plan.get("boundary", False)
 
         options = Options()
         options.avatar = avatar
@@ -188,6 +216,7 @@ class Jobs:
                     target.unlink(missing_ok=True)
                     raise InterruptedError
                 file = app.delivery.issue(app.store.owner, target)
+                app.trusted_download[file["url"].removeprefix(app.delivery.origin)] = plan["chat"]
                 self.path(app).unlink(missing_ok=True)
                 status.update(
                     phase="Готово",

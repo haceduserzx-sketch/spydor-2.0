@@ -91,6 +91,10 @@ window.SpydorBeta = (() => {
       headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:tg.initData})});
     if(!result.ok)throw Error("Не удалось подтвердить вход. Запустите Mini App заново.");
     tg.expand?.();
+    setInterval(()=>{if(account)api("ping").catch(()=>{});},30000);
+    document.addEventListener("visibilitychange",()=>{
+      if(document.visibilityState==="visible"&&account)api("ping").catch(()=>{});
+    });
   }
   function upload(file,ext){
     return new Promise((resolve,reject)=>{
@@ -220,15 +224,35 @@ window.SpydorBeta = (() => {
     sheet("Диалог "+item.id,field("Локальное имя",title),row(btn("Сохранить",()=>change(false)),btn(item.hidden?"Показать":"Скрыть",()=>change(!item.hidden))),
       btn("Вернуть все имена и видимость",async()=>{await api("reset");account=await api("list");dialogs();panel.close();}),
       btn("Экспорт по датам или выбору",planner,"primary"),btn("Состояние и повтор выгрузки",job),
-      btn("Снимок всего архива",snapshot),btn("Удалить записи этого чата",async()=>{
+      btn("Снимок всего архива",()=>snapshot()),btn("Ранее выданные копии",copies),btn("Удалить записи этого чата",async()=>{
         const res=await api("forget");
         sheet("Удаление данных",node("p","Удалить записи и прекратить наблюдение для "+item.original+"? Это отдельный запрос удаления без выгрузки. Сообщения в Telegram останутся."),
           btn("Подтверждаю удаление",async()=>{quota(await api("forget",{confirm:res.challenge}));panel.close();await load();}));
       }));
   }
-  async function snapshot(){
+  async function copies(){
+    const start=input("date"),end=input("date");
+    const profileData=await api("profile");
+    sheet("Копии архива",node("p","Даты очищенных сообщений в текущем чате. Повторно выдаётся весь снимок, включая другие тестовые диалоги владельца."),
+      row(field("С",start),field("По",end)),btn("Поиск по датам",async()=>{
+        const info=await api("archives",{start:start.value,end:end.value});
+        sheet("Выданные периоды");
+        for(const [name,entry] of Object.entries(info.copies)){
+          content.append(node("p",entry.days.map(d=>d.date+" · "+d.messages).join(", ")));
+          if(entry.available)content.append(btn("Получить "+name.slice(0,15),async()=>{
+            const result=await api("copy",{name});
+            content.append(link(result.file,"Скачать проверенный снимок"));
+          }));else content.append(node("p",entry.offer));
+        }
+        for(const span of info.without_receipt)content.append(node("p","Нет квитанции за "+span.join(" — ")));
+      }),node("small","Последние снимки. Для очистки подходит только текущий неизменённый снимок."));
+    for(const entry of profileData.receipts){
+      content.append(btn((entry.automatic?"Авто":"Ручной")+" · "+entry.name.slice(0,15)+" · "+mb(entry.size),()=>snapshot(entry.name)));
+    }
+  }
+  async function snapshot(name){
     sheet("Архив",node("p","Собираем и проверяем снимок…"));
-    const s=await api("snapshot");
+    const s=await api(name?"latest":"snapshot",{name});
     const digest=input("text");
     sheet("Проверенный снимок",link(s.file,"Скачать все чаты"),node("p","Сообщений — "+s.messages),
       node("pre",s.sha256),node("p","Сохраните отдельную копию. Очистка удалит все события архива профиля."),
@@ -242,15 +266,17 @@ window.SpydorBeta = (() => {
   function planner(){
     const start=input("date"),end=input("date"),count=input("number",100),preview=input("checkbox");
     const format=select({both:"HTML + медиа",media:"Оригиналы",html:"HTML",txt:"TXT"},el("format").value);
+    const filter=select({all:"Все материалы",text:"Текст",photo:"Фото и Live Photo",video:"Видео и кружки",audio:"Аудио и голосовые",file:"Документы",sticker:"Стикеры",animation:"GIF"});
     sheet("Параметры экспорта",node("p","Отмечено "+selected.size+". Если заданы обе даты, используется весь интервал UTC."),
-      row(field("С",start),field("По",end)),format,field("Сообщений в части, 1–150",count),
+      row(field("С",start),field("По",end)),format,filter,field("Сообщений в части, 1–150",count),
       row(preview,node("span","Добавить превью M4A и GIF")),
       btn("Рассчитать",async()=>{
-        const plan=await api("plan",{ids:[...selected],start:start.value,end:end.value,format:format.value,page:Number(count.value),convert:preview.checked});
+        const plan=await api("plan",{ids:[...selected],start:start.value,end:end.value,filter:filter.value,format:format.value,page:Number(count.value),convert:preview.checked});
         const first=input("number",1),last=input("number",plan.parts);
         sheet("План выгрузки",node("p",plan.total+" сообщений · "+plan.parts+" частей · оценка "+mb(plan.estimate)),
           field("Первая часть",first),field("Последняя часть",last),
-          btn("Выгрузить",async()=>{await api("run",{first:Number(first.value),last:Number(last.value)});await job();},"primary"));
+          btn(plan.boundary?"Выгрузить найденное":"Выгрузить",async()=>{await api("run",{first:Number(first.value),last:Number(last.value),accept_partial:plan.boundary});await job();},"primary"));
+        if(plan.boundary)content.prepend(node("p","Telegram повторил границу истории. Полнота диапазона не подтверждена.","warn"));
       },"primary"));
   }
   async function job(){

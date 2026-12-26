@@ -54,10 +54,6 @@ def updates(portal, uid):
             acc.state()["blocked"] or (cid > 0 and portal.accounts[cid].state()["blocked"])
         ):
             return
-        watching = any(row["chat"] == cid for row in store.status()["watch"])
-        if not watching:
-            return
-        state = store.apply(update)
         if kind in (
             "updateDeleteMessages",
             "updateChatHasProtectedContent",
@@ -69,6 +65,10 @@ def updates(portal, uid):
                 if app.store == store:
                     app.delivery.tickets.clear()
                     app.cache.clear()
+        watching = any(row["chat"] == cid for row in store.status()["watch"])
+        if not watching:
+            return
+        state = store.apply(update)
         if acc.state()["notify"] and (
             state or kind == "updateDeleteMessages" and not update.get("from_cache")
         ):
@@ -97,6 +97,7 @@ async def idle(portal):
         check = time.monotonic() >= next_check
         if check:
             next_check = time.monotonic() + 30
+            await asyncio.to_thread(portal.sweep)
         for uid, (api, store) in portal.profiles.items():
             guard = portal.locks[uid]
             if not guard.acquire(False):

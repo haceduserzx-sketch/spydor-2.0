@@ -63,7 +63,6 @@ class Messenger:
         self.file = None
         self.uncertain = False
         self.readonly = False
-        self.source = {}
 
     def upload(self, stream, size, ext):
         if not self.allow_send or self.uncertain or self.opened is None or self.pending:
@@ -310,7 +309,6 @@ class Messenger:
                 page = await self.api.call("getChatHistory", only_local=False, **args)
             raw = page["messages"]
         rows = {mid: {"restricted": True, "temporary": False} for mid in missing}
-        self.source = {}
         cursor = min(missing, default=0)
         for item in raw:
             if item["chat_id"] != cid:
@@ -336,7 +334,6 @@ class Messenger:
                 continue
             if selected and not archived and not self.readonly:
                 self.store.apply({"@type": "updateNewMessage", "message": item}, True)
-            self.source[mid] = item
             rows[mid] = dict(
                 id=mid,
                 text=saved[mid]["text"] if archived else m.text,

@@ -14,7 +14,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 from .history import check_chat, disappearing, normalize, pages
 from .legacy_html import build_html_export
 from .local import scratch
-from .media import permitted, stage
+from .media import permitted, stage, sticker_thumbnail
 from .storage import Destination, fingerprint
 from .store import encode
 
@@ -39,6 +39,7 @@ def view(row):
         sender_info=str(m["sender"]),
         content=m["text"],
         entities_json=json.dumps(extra.get("entities", [])),
+        edit_history=json.dumps(m.get("versions", [])),
         reactions_json=json.dumps(extra.get("reactions", {})),
         reply_to_msg_id=extra.get("reply"),
         forward_json=json.dumps(extra.get("forward")) if extra.get("forward") else None,
@@ -46,6 +47,7 @@ def view(row):
         outgoing=m["outgoing"],
         local_path=m.get("asset"),
         preview=m.get("preview"),
+        thumb=m.get("thumb"),
         avatar=m.get("avatar"),
         live_path=m.get("live_asset"),
         live_failure=m.get("live_failure"),
@@ -107,6 +109,8 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None, sta
                             embed["__converted__" + m.local_path] = m.preview
                         if m.avatar:
                             embed["__avatar__" + str(m.sender_id)] = m.avatar
+                        if m.thumb:
+                            embed["__sticker_thumb__" + str(m.msg_id)] = m.thumb
                     html = build_html_export(title, batch, store.owner, embed_map=embed)
                     put(path, html.encode())
                 links.append(f'<li><a href="{path}">{title} ({len(batch)})</a></li>')
@@ -117,7 +121,13 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None, sta
                     flush()
                 current = chat
                 entry = view((body,))
-                for asset in (entry.local_path, entry.live_path, entry.preview, entry.avatar):
+                for asset in (
+                    entry.local_path,
+                    entry.live_path,
+                    entry.preview,
+                    entry.avatar,
+                    entry.thumb,
+                ):
                     if not asset or asset in files:
                         continue
                     source = staged / asset
@@ -179,6 +189,23 @@ def verify(destination, name, expected, meta=None, db=None):
             return manifest
 
 
+def snapshot_rows(db):
+    rows = db.execute("""SELECT e.body,h.chat,h.mid FROM heads h JOIN events e ON h.seq=e.seq
+            WHERE h.status='visible' ORDER BY h.chat,h.mid""")
+    for body, chat, mid in rows:
+        versions = [
+            json.loads(r[0])["text"]
+            for r in db.execute(
+                """SELECT body FROM events WHERE chat=? AND mid=? AND body IS NOT NULL
+               ORDER BY seq DESC LIMIT 16""",
+                (chat, mid),
+            )
+        ]
+        if len(set(versions)) > 1:
+            body = encode(dict(json.loads(body), versions=versions[::-1]))
+        yield body, chat
+
+
 def snapshot(store, destination, automatic=False):
     with store.tx() as db:
         q = store.quota(db)
@@ -186,8 +213,7 @@ def snapshot(store, destination, automatic=False):
         if not n:
             raise ValueError("Нет записей для выгрузки")
         meta = dict(type="snapshot", generation=q["generation"], automatic=automatic)
-        rows = db.execute("""SELECT e.body,h.chat FROM heads h JOIN events e ON h.seq=e.seq
-            WHERE h.status='visible' ORDER BY h.chat,h.mid""")
+        rows = snapshot_rows(db)
         estimate = q["used"] * 5 + (n // store.plan.part + 6) * 1_500_000
         name, (digest, size) = pack(destination, store, rows, meta, estimate, timeline(db))
         if meta["events"] != n:
@@ -393,6 +419,16 @@ async def _stage_history(
                                 if preview != file:
                                     data["preview"] = "media/" + preview.name
                                     media_size += preview.stat().st_size
+                            if (
+                                mode == "both"
+                                and file.suffix == ".tgs"
+                                and message.kind == "messageSticker"
+                                and not data.get("preview")
+                            ):
+                                thumb = await sticker_thumbnail(client, store, raw, base)
+                                if thumb:
+                                    data["thumb"] = thumb.relative_to(base).as_posix()
+                                    media_size += thumb.stat().st_size
                         else:
                             missing[str(message.mid)] = failure
                             data["failure"] = failure
@@ -430,6 +466,7 @@ async def _stage_history(
 
             def render():
                 if options:
+                    meta["unconfirmed_boundary"] = options.boundary
                     meta["page_size"] = options.page_size
                     options.progress(count + skipped, "Упаковка и проверка SHA-256")
                 rows = db.execute("SELECT body,? FROM rows ORDER BY mid", (cid,))

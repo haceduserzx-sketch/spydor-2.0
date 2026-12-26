@@ -83,11 +83,12 @@ class Account:
             ("month", 75, 30, 0),
             ("quarter", 202, 90, 0),
             ("year", 765, 365, 0),
-            ("storage", plan.price or 10, 0, plan.extra),
+            ("storage", plan.price, 0, plan.extra),
         ]
         return {
             key: dict(stars=max(1, price * (100 - discount) // 100), days=days, volume=size)
             for key, price, days, size in items
+            if price > 0
         }
 
     def settings(self, p):

@@ -22,6 +22,7 @@ from archive_pilot.demo_chat import DemoChat
 from archive_pilot.gate import Roster
 from archive_pilot.portal import Portal
 from archive_pilot.store import Store
+from archive_pilot.td import Client, Native
 
 SECRET = "synthetic-test-only"
 
@@ -315,6 +316,75 @@ class Beta(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=5) as pool:
             result = list(pool.map(read, seq))
         self.assertEqual(result, [f"profile {uid}" for uid in seq])
+
+    def test_release_ticket(self):
+        self.call("open", chat=107)
+        uri = self.call("preview", chat=107, mid=2)["url"]
+        path = self.h.find(self.t[107], urlsplit(uri).path)[0]
+        self.assertTrue(path.exists())
+        asyncio.run(
+            updates(self.h, 107)(
+                {"@type": "updateMessageEphemeralContent", "chat_id": 107, "message_id": 2}
+            )
+        )
+        self.assertIsNone(self.h.find(self.t[107], urlsplit(uri).path))
+        self.h.sweep()
+        self.assertFalse(path.exists())
+        directory = self.h.current(self.t[107]).dest.root
+        self.call("logout")
+        self.h.sweep()
+        self.assertFalse(directory.exists())
+
+    def test_copy_and_range(self):
+        api, db = self.h.profiles[107]
+        db.choose(106, since=0)
+        self.call("open")
+        dates = {"start": "2026-01-01", "end": "2026-01-02"}
+        plan = self.call("plan", **dates, format="txt", page=2, filter="text")
+        self.assertEqual((plan["parts"], plan["total"]), (2, 3))
+        self.assertTrue(plan["boundary"])
+        with self.assertRaises(ValueError):
+            self.call("run", first=1, last=2)
+        item = sample(106, 5, "первая версия")
+        db.apply({"@type": "updateNewMessage", "message": item})
+        db.apply(
+            {
+                "@type": "updateMessageContent",
+                "chat_id": 106,
+                "message_id": 5,
+                "new_content": sample(106, 5, "вторая версия")["content"],
+            }
+        )
+        snap = self.call("snapshot")
+        name = snap["name"]
+        with ZipFile(self.base / "verified-107" / name) as z:
+            page = z.read("part-00001.html").decode()
+            self.assertIn("первая версия", page)
+            self.assertIn("вторая версия", page)
+        self.assertEqual(self.call("latest", name=name)["sha256"], snap["sha256"])
+        self.call("clean", name=name, digest=snap["sha256"])
+        issued = self.call("archives", **dates)
+        self.assertEqual(issued["coverage"], "partial")
+        self.assertTrue(issued["copies"][name]["available"])
+        self.assertIn("file", self.call("copy", name=name))
+        with self.assertRaises(PermissionError):
+            self.call("copy", 108, name=name)
+
+    def test_native_five_clients(self):
+        async def probe():
+            clients = [Client(Native()) for _ in range(5)]
+            try:
+                answers = await asyncio.gather(
+                    *(api.call("getOption", name="version") for api in clients)
+                )
+                self.assertEqual(
+                    [x["@client_id"] for x in answers], [api.wire.id for api in clients]
+                )
+            finally:
+                await asyncio.gather(*(api.close() for api in clients))
+            self.assertFalse(any(api.wire.id in Native._mailboxes for api in clients))
+
+        asyncio.run(probe())
 
     def test_codecs(self):
         import imageio_ffmpeg

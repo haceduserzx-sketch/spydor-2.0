@@ -160,11 +160,18 @@ class Media(unittest.IsolatedAsyncioTestCase):
         }
         for ext, fmt in [("tgs", "Tgs"), ("webp", "Webp")]:
             m[6]["content"]["sticker"]["format"] = {"@type": "stickerFormat" + fmt}
+            m[6]["content"]["sticker"]["thumbnail"] = {
+                "format": {"@type": "thumbnailFormatWebp"},
+                "file": file(11),
+            }
             result = await self.export([6, 7, 8])
             with ZipFile(self.dest.path(result["name"])) as z:
                 for asset, fid in [(f"6.{ext}", 6), ("7.jpg", 7), ("7-live.mov", 9), ("8.mp3", 10)]:
                     self.assertEqual(z.read("media/" + asset), bytes([fid]) * 64)
                 self.assertIn(b"media/7-live.mov", z.read("part-00001.html"))
+                if ext == "tgs":
+                    self.assertEqual(z.read("thumbs/6.webp"), bytes([11]) * 64)
+                    self.assertIn(b"thumbs/6.webp", z.read("part-00001.html"))
         self.api.downloads.clear()
         m[8]["content"]["caption"] = {"text": "Подпись"}
         result = await self.export([8], "txt")

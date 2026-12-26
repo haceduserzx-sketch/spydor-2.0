@@ -282,6 +282,72 @@ class Download(unittest.TestCase):
             self.assertEqual(self.request(url).status, 404)
 
     @unittest.skipUnless(os.getenv("SPYDOR_LARGE") == "1", "Большой локальный прогон по запросу")
+    def test_beta_large(self):
+        portal = build(self.path, 2)
+        self.addCleanup(portal.close)
+        api, store = portal.profiles[107]
+        src = api.chats[107][2]["content"]["photo"]["sizes"][0]["photo"]
+        original = api.call
+
+        async def generate(method, **kw):
+            if method != "downloadFile":
+                return await original(method, **kw)
+            file = store.root / "cache" / "demo-1.jpg"
+            file.parent.mkdir(exist_ok=True)
+            with file.open("xb") as out:
+                for _ in range(kw["limit"] // 1_000_000):
+                    block = os.urandom(1_000_000)
+                    expected.update(block)
+                    out.write(block)
+            return dict(id=1, local=dict(path=str(file), is_downloading_completed=True))
+
+        api.call = generate
+        with serve(self.d, self.cert, self.key, portal=portal) as d:
+            headers = {"Origin": d.origin}
+            result = self.request(
+                d.origin + "/session", "POST", headers, json.dumps({"initData": init(107)})
+            )
+            headers["Cookie"] = result.getheader("Set-Cookie").split(";")[0]
+
+            def post(action, **kw):
+                response = self.request(
+                    d.origin + "/select",
+                    "POST",
+                    headers,
+                    json.dumps(dict(action=action, chat=107, **kw)),
+                )
+                self.assertEqual(response.status, 200)
+                return json.load(response)
+
+            post("open")
+            for mb in (60, 150, 500):
+                size = src["size"] = mb * 1_000_000
+                self.assertGreater(shutil.disk_usage(self.folder).free, 2 * size + 3260000000)
+                expected = hashlib.sha256()
+                start = time.monotonic()
+                url = post("export", ids=[2], format="media")["file"]["url"]
+                data = hashlib.sha256()
+                received = 0
+                for stop in (1234567, size // 2 + 9, size):
+                    extra = {"Range": f"bytes={received}-"} if received else {}
+                    with self.request(url, headers=headers | extra) as res:
+                        self.assertEqual(res.status, 206 if received else 200)
+                        while received < stop:
+                            chunk = res.read(min(262144, stop - received))
+                            self.assertTrue(chunk)
+                            data.update(chunk)
+                            received += len(chunk)
+                self.assertEqual(data.digest(), expected.digest())
+                self.assertEqual(received, size)
+                self.assertEqual(store.status()["used"], 0)
+                print(
+                    f"Beta HTTPS: {mb} MB, two reconnects, verified in {time.monotonic() - start:.2f}s"
+                )
+            post("logout")
+            portal.sweep()
+            self.assertFalse(list(portal.root.rglob("*.jpg")))
+
+    @unittest.skipUnless(os.getenv("SPYDOR_LARGE") == "1", "Большой локальный прогон по запросу")
     def test_real_sizes(self):
         class Large(Files):
             async def call(self, method, **params):

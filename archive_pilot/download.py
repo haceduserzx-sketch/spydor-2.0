@@ -272,7 +272,7 @@ def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, po
                     if self.command == "HEAD":
                         return
                     while length:
-                        if portal and not portal.find(self.session(), self.path):
+                        if portal and not portal.streaming(self.session(), self.path):
                             return
                         block = source.read(min(length, 256 * 1024))
                         if not block:
