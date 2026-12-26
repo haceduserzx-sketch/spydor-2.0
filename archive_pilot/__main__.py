@@ -73,6 +73,11 @@ def cli():
             source.add_argument("--ids", type=int, nargs="+", help="ID сообщений TDLib")
             source.add_argument("--link", help="Ссылка https://t.me/ на одно сообщение")
             cmd.add_argument("--format", choices=("html", "both", "media"), default="html")
+            cmd.add_argument(
+                "--fresh",
+                action="store_true",
+                help="Повторно запросить период в Telegram при наличии квитанций",
+            )
     for action in ("verify", "clean"):
         cmd = sub.add_parser(action)
         cmd.add_argument("name")
@@ -217,10 +222,18 @@ async def run(args):
             return db.status() | {"last_export": db.history_job(), "disk": db.disk()}
         if action == "archives":
             return periods(db, dest, args.chat, *dates(args))
-        if action == "export" and args.start and args.end:
+        if (
+            action == "export"
+            and args.start
+            and args.end
+            and not (args.link or args.ids or args.fresh)
+        ):
             found = periods(db, dest, args.chat, *dates(args))
             if found["copies"]:
-                output(found)
+                return found | {
+                    "next": "Для целой проверенной копии используйте reissue. "
+                    "Для новой выборки укажите период без квитанции или добавьте --fresh."
+                }
         if action == "remove":
             db.choose(args.chat, False)
             return db.status()

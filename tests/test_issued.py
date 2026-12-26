@@ -1,10 +1,14 @@
+import asyncio
 import subprocess
 import sys
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from archive_pilot.__main__ import run
 from archive_pilot.config import Plan
 from archive_pilot.demo import sample
 from archive_pilot.export import check_snapshot, snapshot
@@ -62,6 +66,53 @@ class Issued(unittest.TestCase):
         self.s.plan = replace(self.plan, reserve=10**18)
         with self.assertRaises(OSError):
             check_snapshot(self.s, self.out, name, confirm=sha)
+        self.assertTrue(self.s.status()["used"])
+
+    def test_existing_period_does_not_fetch_again(self):
+        name = snapshot(self.s, self.out)
+        sha = check_snapshot(self.s, self.out, name)["sha256"]
+        check_snapshot(self.s, self.out, name, confirm=sha)
+        args = SimpleNamespace(
+            owner=101,
+            config="pilot.toml",
+            out=self.out.root,
+            action="export",
+            start="1970-01-04",
+            end="1970-01-06",
+            chat=25,
+            link=None,
+            ids=None,
+            fresh=False,
+        )
+        with (
+            patch("archive_pilot.__main__.profile", return_value=self.s.root),
+            patch("archive_pilot.__main__.telegram", return_value={"fresh": True}) as network,
+        ):
+            result = asyncio.run(run(args))
+            self.assertEqual(result["coverage"], "partial")
+            self.assertIn(name, result["copies"])
+            args.end = "1970-01-04"
+            self.assertEqual(asyncio.run(run(args))["coverage"], "full")
+            network.assert_not_called()
+            args.fresh = True
+            self.assertEqual(asyncio.run(run(args)), {"fresh": True})
+            network.assert_awaited_once()
+
+    def test_reserve_lost_during_write(self):
+        name = "history-" + "a" * 32 + ".zip"
+        with patch(
+            "archive_pilot.config.shutil.disk_usage",
+            side_effect=[
+                SimpleNamespace(free=10**10),
+                SimpleNamespace(free=10**10),
+                SimpleNamespace(free=0),
+            ],
+        ):
+            with self.assertRaises(OSError):
+                with self.out.writing(name, 100) as stream:
+                    stream.write(b"x" * 1048576)
+                    stream.write(b"y")
+        self.assertFalse(list(self.out.root.iterdir()))
         self.assertTrue(self.s.status()["used"])
 
     def test_crash_recovery(self):
