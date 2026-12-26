@@ -205,6 +205,10 @@ class Store:
             if head and head["status"] != "visible":
                 return
             old = Message(**json.loads(head["body"])) if head else None
+            if kind == "updateMessageEphemeralContent":
+                if old:
+                    self.hide(db, cid, mid, "restricted")
+                return
             if kind == "updateNewMessage":
                 msg = normalize(raw)
                 if not msg:

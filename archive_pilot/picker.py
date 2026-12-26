@@ -16,6 +16,8 @@ def original(path, plan):
     """Извлечь единственный оригинал потоком в закрытый каталог выдачи."""
     with ZipFile(path) as archive:
         names = [n for n in archive.namelist() if n.startswith("media/")]
+        if len(names) > 1:
+            return path
         if len(names) != 1:
             raise ValueError("Вложение недоступно")
         info = archive.getinfo(names[0])

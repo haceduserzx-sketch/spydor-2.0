@@ -87,8 +87,13 @@ def copy_original(source, target, size, store):
             raise ValueError("Вложение изменилось")
 
 
-async def stage(client, store, raw, folder):
-    info = attachment(raw["content"])
+async def stage(client, store, raw, folder, *, live=False):
+    content = raw["content"]
+    info = (
+        attachment({"@type": "messageVideo", "video": content["video"]})
+        if live
+        else attachment(content)
+    )
     if not info:
         return None, "unavailable"
     file, ext = info
@@ -97,7 +102,8 @@ async def stage(client, store, raw, folder):
     if size <= 0:
         return None, "size_unknown"
     fid = file["id"]
-    path = Path(folder) / f"{raw['id']}.{ext}"
+    suffix = "-live" if live else ""
+    path = Path(folder) / f"{raw['id']}{suffix}.{ext}"
     owned = False
     try:
         if not local.get("is_downloading_completed"):

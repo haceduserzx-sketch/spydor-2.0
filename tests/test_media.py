@@ -146,3 +146,53 @@ class Media(unittest.IsolatedAsyncioTestCase):
         result = await self.export(job["ids"], job["mode"])
         self.assertEqual(result["media_bytes"], 64)
         self.assertIsNone(self.store.history_job())
+
+    async def test_legacy_formats(self):
+        m = self.api.messages
+
+        def file(fid):
+            return dict(id=fid, size=64, local={"can_be_downloaded": True})
+
+        m[7]["content"]["video"] = {"video": file(9), "file_name": "clip.mov"}
+        m[8]["content"] = {
+            "@type": "messageAudio",
+            "audio": {"audio": file(10), "file_name": "test.mp3"},
+        }
+        for ext, fmt in [("tgs", "Tgs"), ("webp", "Webp")]:
+            m[6]["content"]["sticker"]["format"] = {"@type": "stickerFormat" + fmt}
+            result = await self.export([6, 7, 8])
+            with ZipFile(self.dest.path(result["name"])) as z:
+                for asset, fid in [(f"6.{ext}", 6), ("7.jpg", 7), ("7-live.mov", 9), ("8.mp3", 10)]:
+                    self.assertEqual(z.read("media/" + asset), bytes([fid]) * 64)
+                self.assertIn(b"media/7-live.mov", z.read("part-00001.html"))
+        self.api.downloads.clear()
+        m[8]["content"]["caption"] = {"text": "Подпись"}
+        result = await self.export([8], "txt")
+        with ZipFile(self.dest.path(result["name"])) as z:
+            self.assertIn("<audio> Подпись", z.read("part-00001.txt").decode())
+        self.assertFalse(self.api.downloads)
+
+    async def test_disappearing_never_downloaded(self):
+        for i, field in enumerate(
+            [
+                {"self_destruct_type": {"@type": "messageSelfDestructTypeImmediately"}},
+                {"self_destruct_in": 5},
+                {"ephemeral_content": {}},
+                {"ephemeral_message_id": 123},
+                {
+                    "self_destruct_type": {
+                        "@type": "messageSelfDestructTypeTimer",
+                        "self_destruct_time": 20,
+                    }
+                },
+                {"auto_delete_in": 10},
+            ],
+            1,
+        ):
+            self.api.messages[i].update(field)
+        self.api.messages[7]["content"]["is_secret"] = True
+        for mode in ["both", "html", "txt", "media"]:
+            with self.assertRaises(PermissionError):
+                await self.export(list(range(1, 8)), mode)
+        self.assertEqual(self.api.downloads, [])
+        self.assertEqual(list(self.dest.root.iterdir()), [])

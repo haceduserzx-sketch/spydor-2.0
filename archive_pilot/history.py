@@ -60,15 +60,25 @@ async def check_chat(client, cid, *, linked=False):
     return chat
 
 
+def disappearing(raw):
+    content = raw.get("content", {})
+    return bool(
+        raw.get("auto_delete_in", 0)
+        or raw.get("self_destruct_type") is not None
+        or raw.get("self_destruct_in", 0)
+        or raw.get("ephemeral_content") is not None
+        or raw.get("ephemeral_message_id", 0)
+        or content.get("is_secret")
+        or content.get("@type", "").startswith("messageExpired")
+    )
+
+
 def normalize(raw, *, linked=False):
     if (
         raw.get("can_be_saved") is not True
         or raw.get("auto_delete_in") != 0
-        or raw.get("self_destruct_type")
-        or raw.get("self_destruct_in", 0)
-        or raw.get("ephemeral_content")
+        or disappearing(raw)
         or raw.get("restriction_info")
-        or raw.get("content", {}).get("is_secret")
         or raw.get("has_protected_content")
         or raw.get("sending_state")
         or raw.get("scheduling_state")

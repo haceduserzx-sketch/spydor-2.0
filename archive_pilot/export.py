@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
-from .history import check_chat, normalize, pages
+from .history import check_chat, disappearing, normalize, pages
 from .legacy_html import build_html_export
 from .local import scratch
 from .media import permitted, stage
@@ -40,6 +40,8 @@ def view(row):
         created_at=datetime.fromtimestamp(m["sent"], timezone.utc),
         outgoing=m["outgoing"],
         local_path=m.get("asset"),
+        live_path=m.get("live_asset"),
+        live_failure=m.get("live_failure"),
         attachment_status="файл недоступен" if m.get("failure") else "вложение не выбрано",
         media_type="text"
         if m["kind"] == "messageText"
@@ -82,9 +84,18 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None, sta
                     return
                 path = f"part-{len(links) + 1:05d}.html"
                 title = f"Чат {current} · UTC · часть {len(links) + 1}"
-                embed = {m.local_path: m.local_path for m in batch if m.local_path}
-                html = build_html_export(title, batch, store.owner, embed_map=embed)
-                put(path, html.encode())
+                if mode == "txt":
+                    path = path.replace(".html", ".txt")
+                    text = "".join(
+                        f"[{m.created_at:%Y-%m-%d %H:%M:%S} UTC] {m.sender_info} "
+                        f"<{m.media_type}> {m.content}\n"
+                        for m in batch
+                    )
+                    put(path, text.encode())
+                else:
+                    embed = {p: p for m in batch for p in (m.local_path, m.live_path) if p}
+                    html = build_html_export(title, batch, store.owner, embed_map=embed)
+                    put(path, html.encode())
                 links.append(f'<li><a href="{path}">{title} ({len(batch)})</a></li>')
                 batch.clear()
 
@@ -93,8 +104,9 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None, sta
                     flush()
                 current = chat
                 entry = view((body,))
-                if entry.local_path:
-                    asset = entry.local_path
+                for asset in (entry.local_path, entry.live_path):
+                    if not asset:
+                        continue
                     source = staged / asset
                     digest = sha256()
                     info = ZipInfo(asset)
@@ -241,8 +253,8 @@ async def one_off(
     linked=False,
     retryable=True,
 ):
-    if mode not in ("html", "media", "both"):
-        raise ValueError("Выберите html, media или both")
+    if mode not in ("html", "media", "both", "txt"):
+        raise ValueError("Выберите html, media, both или txt")
     if ids is not None:
         if not ids or len(ids) > 100 or any(type(x) is not int or not 0 < x < 2**53 for x in ids):
             raise ValueError("Выберите от 1 до 100 ID сообщений")
@@ -261,7 +273,8 @@ async def one_off(
             (kind == "updateChatHasProtectedContent" and update["has_protected_content"])
             or (kind == "updateChatMessageAutoDeleteTime" and update["message_auto_delete_time"])
             or (kind == "updateDeleteMessages" and not update["from_cache"])
-            or (kind == "updateMessageContent" and update["new_content"].get("is_secret"))
+            or kind == "updateMessageEphemeralContent"
+            or (kind == "updateMessageContent" and disappearing({"content": update["new_content"]}))
         ):
             raise PermissionError("Условия выдачи изменились. Повторите выгрузку")
 
@@ -329,7 +342,7 @@ async def _stage_history(client, store, destination, cid, start, end, ids, mode,
                         skipped += 1
                         continue
                     data = asdict(message)
-                    if mode != "html" and message.kind != "messageText":
+                    if mode in ("both", "media") and message.kind != "messageText":
                         file, failure = await stage(client, store, raw, folder)
                         if file:
                             if not await permitted(client, raw, linked=linked):
@@ -339,6 +352,18 @@ async def _stage_history(client, store, destination, cid, start, end, ids, mode,
                         else:
                             missing[str(message.mid)] = failure
                             data["failure"] = failure
+                        if message.kind == "messagePhoto" and raw["content"].get("video"):
+                            if not await permitted(client, raw, linked=linked):
+                                raise PermissionError("Доступ к Live Photo отозван")
+                            video, failure = await stage(client, store, raw, folder, live=True)
+                            if not await permitted(client, raw, linked=linked):
+                                raise PermissionError("Доступ к Live Photo отозван")
+                            if video:
+                                data["live_asset"] = "media/" + video.name
+                                media_size += video.stat().st_size
+                            else:
+                                missing[f"{message.mid}-live"] = failure
+                                data["live_failure"] = failure
                     body = encode(data)
                     size += len(body)
                     count += 1

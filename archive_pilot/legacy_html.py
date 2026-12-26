@@ -407,6 +407,12 @@ def build_html_export(
                 f" — {html.escape(getattr(m, 'attachment_status', 'вложение не включено'))}</div>"
             )
 
+        live_uri = embed_map.get(getattr(m, "live_path", None))
+        if live_uri:
+            media_html += f'<div class="media-wrap"><video controls playsinline preload="metadata" src="{live_uri}"></video></div>'
+        elif getattr(m, "live_failure", None):
+            media_html += '<div class="media-badge">Live Photo · видео недоступно</div>'
+
         current_text, past_edits = _current_and_past_edits(m)
         raw_text = _plain_from_saved_content(current_text)
         text_html = ""

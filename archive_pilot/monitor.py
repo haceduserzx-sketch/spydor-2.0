@@ -20,6 +20,7 @@ async def watch(client, store, export, seconds=0, interval=120):
         "updateNewMessage",
         "updateMessageEdited",
         "updateMessageContent",
+        "updateMessageEphemeralContent",
         "updateDeleteMessages",
         "updateChatHasProtectedContent",
         "updateChatMessageAutoDeleteTime",

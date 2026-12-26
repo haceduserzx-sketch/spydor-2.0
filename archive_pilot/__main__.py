@@ -72,7 +72,7 @@ def cli():
             source = cmd.add_mutually_exclusive_group()
             source.add_argument("--ids", type=int, nargs="+", help="ID сообщений TDLib")
             source.add_argument("--link", help="Ссылка https://t.me/ на одно сообщение")
-            cmd.add_argument("--format", choices=("html", "both", "media"), default="html")
+            cmd.add_argument("--format", choices=("html", "both", "media", "txt"), default="html")
             cmd.add_argument(
                 "--fresh",
                 action="store_true",
