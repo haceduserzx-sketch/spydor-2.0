@@ -1,6 +1,13 @@
 """Страницы TDLib. В постоянный архив допускается лишь явно разрешённое содержимое."""
-from dataclasses import dataclass
+
 import time
+from dataclasses import dataclass
+
+from .td import TelegramError
+
+
+class ProtectedChat(PermissionError):
+    """Положительно подтверждён запрет. Ошибка сети не является запретом."""
 
 
 @dataclass(frozen=True)
@@ -16,23 +23,46 @@ class Message:
 
 
 def allowed_chat(chat):
-    return (chat.get("type", {}).get("@type") == "chatTypePrivate"
-            and chat.get("has_protected_content") is False
-            and chat.get("message_auto_delete_time") == 0)
+    return (
+        chat.get("type", {}).get("@type") == "chatTypePrivate"
+        and chat.get("has_protected_content") is False
+        and chat.get("message_auto_delete_time") == 0
+    )
 
 
 async def check_chat(client, cid):
-    chat = await client.call("getChat", chat_id=cid)
+    try:
+        chat = await client.call("getChat", chat_id=cid)
+    except TelegramError as error:
+        # После нового запуска без кэша локальный getChat может не знать диалог.
+        if error.code not in (400, 404):
+            raise
+        async for entry in client.dialogs():
+            if entry["id"] == cid:
+                break
+        else:
+            raise PermissionError("Диалог не найден в доступных списках") from error
+        chat = await client.call("getChat", chat_id=cid)
+    if chat["id"] == cid and (
+        chat.get("has_protected_content") or chat.get("message_auto_delete_time")
+    ):
+        raise ProtectedChat("Диалог защищён или настроено автоудаление")
     if chat["id"] != cid or not allowed_chat(chat):
         raise PermissionError("Нужен доступный личный диалог без защиты и автоудаления")
     return chat
 
 
 def normalize(raw):
-    if (raw.get("can_be_saved") is not True or raw.get("auto_delete_in") != 0
-            or raw.get("self_destruct_type") or raw.get("self_destruct_in", 0)
-            or raw.get("ephemeral_content") or raw.get("restriction_info")
-            or raw.get("sending_state") or raw.get("scheduling_state")):
+    if (
+        raw.get("can_be_saved") is not True
+        or raw.get("auto_delete_in") != 0
+        or raw.get("self_destruct_type")
+        or raw.get("self_destruct_in", 0)
+        or raw.get("ephemeral_content")
+        or raw.get("restriction_info")
+        or raw.get("sending_state")
+        or raw.get("scheduling_state")
+    ):
         return None
     sender = raw.get("sender_id", {})
     if sender.get("@type") != "messageSenderUser":
@@ -41,13 +71,29 @@ def normalize(raw):
     t = content["@type"]
     if t == "messageText":
         text = content["text"]["text"]
-    elif t in {"messagePhoto", "messageVideo", "messageAudio", "messageVoiceNote",
-               "messageDocument", "messageAnimation", "messageVideoNote", "messageSticker"}:
+    elif t in {
+        "messagePhoto",
+        "messageVideo",
+        "messageAudio",
+        "messageVoiceNote",
+        "messageDocument",
+        "messageAnimation",
+        "messageVideoNote",
+        "messageSticker",
+    }:
         text = content.get("caption", {}).get("text", "")
     else:
         return None
-    return Message(raw["chat_id"], raw["id"], raw["date"], raw.get("edit_date", 0),
-                   sender["user_id"], raw["is_outgoing"], t, text)
+    return Message(
+        raw["chat_id"],
+        raw["id"],
+        raw["date"],
+        raw.get("edit_date", 0),
+        sender["user_id"],
+        raw["is_outgoing"],
+        t,
+        text,
+    )
 
 
 async def pages(client, cid, start=0, end=None, max_pages=500):
@@ -56,8 +102,14 @@ async def pages(client, cid, start=0, end=None, max_pages=500):
     upper = end if end is not None else int(time.time()) + 1
     anchor = 0
     for _ in range(max_pages):
-        page = await client.call("getChatHistory", chat_id=cid, from_message_id=anchor,
-                                 offset=0, limit=100, only_local=False)
+        page = await client.call(
+            "getChatHistory",
+            chat_id=cid,
+            from_message_id=anchor,
+            offset=0,
+            limit=100,
+            only_local=False,
+        )
         rows = page["messages"]
         if not rows:
             return

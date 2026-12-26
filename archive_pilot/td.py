@@ -1,13 +1,15 @@
 """TDLib JSON, один приёмник на процесс. Нет передачи сессии сторонним службам."""
+
 import asyncio
 import base64
-from getpass import getpass
 import json
 import os
-from pathlib import Path
 import re
 import sys
+import threading
 import time
+from getpass import getpass
+from pathlib import Path
 
 
 class TelegramError(RuntimeError):
@@ -19,18 +21,24 @@ class TelegramError(RuntimeError):
 
 
 class Native:
+    # При Ctrl+C предыдущий вызов в рабочем потоке может ещё ждать ответа.
+    _receiver = threading.Lock()
+
     def __init__(self):
         import tdjson
+
         self.lib = tdjson
-        tdjson.td_execute(json.dumps({"@type": "setLogVerbosityLevel",
-                                      "new_verbosity_level": 0}).encode())
+        tdjson.td_execute(
+            json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 0}).encode()
+        )
         self.id = tdjson.td_create_client_id()
 
     def send(self, data):
         self.lib.td_send(self.id, json.dumps(data).encode())
 
     def receive(self):
-        raw = self.lib.td_receive(0.2)
+        with self._receiver:
+            raw = self.lib.td_receive(0.2)
         if raw:
             obj = json.loads(raw)
             if obj.get("@client_id") == self.id:
@@ -47,17 +55,26 @@ def parameters(root: Path):
     password = getpass("Отдельный ключ локальной базы TDLib (сохраните у себя): ")
     if len(password) < 16:
         raise ValueError("Нужен отдельный случайный ключ длиной от 16 символов")
-    return dict(api_id=api_id, api_hash=api_hash,
-                database_directory=str(root / "td"), files_directory=str(root / "cache"),
-                database_encryption_key=base64.b64encode(password.encode()).decode(),
-                use_message_database=False, use_chat_info_database=False,
-                use_file_database=False, use_secret_chats=False, use_test_dc=False,
-                system_language_code="ru", device_model="Archive pilot CLI",
-                application_version="0.1")
+    return dict(
+        api_id=api_id,
+        api_hash=api_hash,
+        database_directory=str(root / "td"),
+        files_directory=str(root / "cache"),
+        database_encryption_key=base64.b64encode(password.encode()).decode(),
+        use_message_database=False,
+        use_chat_info_database=False,
+        use_file_database=False,
+        use_secret_chats=False,
+        use_test_dc=False,
+        system_language_code="ru",
+        device_model="Archive pilot CLI",
+        application_version="0.1",
+    )
 
 
 def display_qr(link):
     import qrcode
+
     if not link.startswith("tg://login?token="):
         raise ValueError("Неизвестная ссылка авторизации")
     qr = qrcode.QRCode(border=4)
@@ -96,8 +113,9 @@ class Client:
         elif kind == "updateNewChat":
             c = obj["chat"]
             # Не держать последние сообщения и черновики каталога.
-            self.catalog[c["id"]] = {k: c.get(k) for k in
-                                      ("id", "title", "type", "has_protected_content")}
+            self.catalog[c["id"]] = {
+                k: c.get(k) for k in ("id", "title", "type", "has_protected_content")
+            }
         elif kind == "updateChatHasProtectedContent":
             if obj["chat_id"] in self.catalog:
                 self.catalog[obj["chat_id"]]["has_protected_content"] = obj["has_protected_content"]
@@ -144,8 +162,10 @@ class Client:
             elif state == "authorizationStateWaitOtherDeviceConfirmation":
                 show_qr(self.state["link"])
             elif state == "authorizationStateWaitPassword":
-                await self.call("checkAuthenticationPassword",
-                                password=secret("2FA Telegram (только локальный ввод): "))
+                await self.call(
+                    "checkAuthenticationPassword",
+                    password=secret("2FA Telegram (только локальный ввод): "),
+                )
             elif state == "authorizationStateWaitCode":
                 await self.call("checkAuthenticationCode", code=secret("Код в локальном клиенте: "))
             elif state == "authorizationStateReady":

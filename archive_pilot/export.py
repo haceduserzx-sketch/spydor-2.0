@@ -1,16 +1,18 @@
 """Порционная запись с проверкой каждого файла и повторной сверкой перед очисткой."""
+
 import asyncio
+import json
+import sqlite3
+import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from hashlib import sha256
-import json
-import sqlite3
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from uuid import uuid4
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import ZIP_DEFLATED, ZipFile
 
-from .history import normalize, pages, check_chat
+from .history import check_chat, normalize, pages
 from .legacy_html import build_html_export
 from .storage import Destination, fingerprint
 from .store import encode
@@ -29,11 +31,18 @@ def timeline(db):
 
 def view(row):
     m = json.loads(row[0])
-    return SimpleNamespace(msg_id=m["mid"], sender_id=m["sender"],
-                           sender_info=str(m["sender"]), content=m["text"],
-                           created_at=datetime.fromtimestamp(m["sent"], timezone.utc),
-                           local_path=None, media_type="text" if m["kind"] == "messageText"
-                           else m["kind"].removeprefix("message").lower(), is_deleted=False)
+    return SimpleNamespace(
+        msg_id=m["mid"],
+        sender_id=m["sender"],
+        sender_info=str(m["sender"]),
+        content=m["text"],
+        created_at=datetime.fromtimestamp(m["sent"], timezone.utc),
+        local_path=None,
+        media_type="text"
+        if m["kind"] == "messageText"
+        else m["kind"].removeprefix("message").lower(),
+        is_deleted=False,
+    )
 
 
 def pack(destination: Destination, store, rows, meta, estimate, events=None):
@@ -43,6 +52,7 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None):
     links = []
     with destination.writing(name, estimate) as stream:
         with ZipFile(stream, "w", compression=ZIP_DEFLATED, compresslevel=2) as archive:
+
             def put(path, data):
                 archive.writestr(path, data)
                 files[path] = sha256(data).hexdigest()
@@ -64,8 +74,8 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None):
             def flush():
                 if not batch:
                     return
-                path = f"part-{len(links)+1:05d}.html"
-                title = f"Чат {current} · UTC · часть {len(links)+1}"
+                path = f"part-{len(links) + 1:05d}.html"
+                title = f"Чат {current} · UTC · часть {len(links) + 1}"
                 html = build_html_export(title, batch, store.owner)
                 put(path, html.encode())
                 links.append(f'<li><a href="{path}">{title} ({len(batch)})</a></li>')
@@ -78,9 +88,14 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None):
                 batch.append(view((body,)))
                 total += 1
             flush()
-            put("index.html", ('<!doctype html><meta charset="utf-8"><title>Архив</title>'
-                               f'<h1>Архив · {total} сообщений</h1><p>Текст и подписи. '
-                               'Вложения не скачивались.</p><ol>' + "".join(links) + '</ol>').encode())
+            put(
+                "index.html",
+                (
+                    '<!doctype html><meta charset="utf-8"><title>Архив</title>'
+                    f"<h1>Архив · {total} сообщений</h1><p>Текст и подписи. "
+                    "Вложения не скачивались.</p><ol>" + "".join(links) + "</ol>"
+                ).encode(),
+            )
             meta.update(owner=store.owner, messages=total, files=files)
             put_manifest = encode(meta)
             archive.writestr("manifest.json", put_manifest)
@@ -130,8 +145,12 @@ def snapshot(store, destination, automatic=False):
         name, (digest, size) = pack(destination, store, rows, meta, estimate, timeline(db))
         if meta["events"] != n:
             raise ValueError("Число записей не совпало")
-        db.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",
-                   (name, q["generation"], digest, size, int(automatic)))
+        db.execute(
+            "INSERT INTO receipts VALUES(?,?,?,?,?)",
+            (name, q["generation"], digest, size, int(automatic)),
+        )
+        if automatic:
+            db.execute("INSERT OR IGNORE INTO alert_cycle VALUES(1)")
         return name
 
 
@@ -154,12 +173,45 @@ def check_snapshot(store, destination, name, *, confirm=None):
                 ON CONFLICT(chat) DO UPDATE SET mid=max(mid,excluded.mid)""")
             db.execute("DELETE FROM heads")
             db.execute("DELETE FROM events")
+            db.execute("DELETE FROM alert_cycle")
             db.execute("UPDATE profile SET generation=generation+1, used=0, blocked=0, warned=0")
-        return {"sha256": receipt["digest"], "events": manifest["events"],
-                "messages": manifest["messages"], "cleaned": confirm is not None}
+        return {
+            "sha256": receipt["digest"],
+            "events": manifest["events"],
+            "messages": manifest["messages"],
+            "cleaned": confirm is not None,
+        }
 
 
 async def one_off(client, store, destination, cid, start=0, end=None):
+    previous = client.handler
+
+    async def guard(update):
+        if previous:
+            await previous(update)
+        if update.get("chat_id") != cid:
+            return
+        kind = update["@type"]
+        if (
+            (kind == "updateChatHasProtectedContent" and update["has_protected_content"])
+            or (kind == "updateChatMessageAutoDeleteTime" and update["message_auto_delete_time"])
+            or (kind == "updateDeleteMessages" and not update["from_cache"])
+        ):
+            raise PermissionError("Условия выдачи изменились. Повторите выгрузку")
+
+    client.handler = guard
+    try:
+        return await _stage_history(client, store, destination, cid, start, end)
+    finally:
+        client.handler = previous
+
+
+async def _stage_history(client, store, destination, cid, start, end):
+    created = int(time.time())
+    if end is None:
+        end = created + 1
+    await check_chat(client, cid)
+    await asyncio.to_thread(store.history_job, (cid, start, end, "pending", None, created))
     with TemporaryDirectory(dir=store.root) as tmp:
         db = sqlite3.connect(tmp + "/staging.sqlite", check_same_thread=False)
         try:
@@ -181,13 +233,28 @@ async def one_off(client, store, destination, cid, start=0, end=None):
                 store.plan.space(store.root, size + 65536)
                 await asyncio.to_thread(db.executemany, "INSERT INTO rows VALUES(?,?)", items)
             await check_chat(client, cid)
-            meta = dict(type="history", chat=cid, start=start, end=end, skipped=skipped,
-                        unconfirmed_boundary=boundary)
+            meta = dict(
+                type="history",
+                chat=cid,
+                start=start,
+                end=end,
+                skipped=skipped,
+                unconfirmed_boundary=boundary,
+            )
+
             def render():
                 rows = db.execute("SELECT body,? FROM rows ORDER BY mid", (cid,))
                 estimate = size * 4 + (count // store.plan.part + 1) * 1_500_000
                 return pack(destination, store, rows, meta, estimate)[0]
-            name = await asyncio.to_thread(render)
+
+            worker = asyncio.create_task(asyncio.to_thread(render))
+            try:
+                name = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # Дождаться освобождения staging.sqlite перед закрытием и очисткой.
+                await worker
+                raise
+            await asyncio.to_thread(store.history_job, (cid, start, end, "complete", name, created))
             return {"name": name, "count": count, "skipped": skipped, "boundary": boundary}
         finally:
             db.close()

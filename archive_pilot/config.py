@@ -1,8 +1,8 @@
+import shutil
+import tomllib
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-import shutil
-import tomllib
 
 
 def gb(value):
@@ -29,17 +29,30 @@ class Plan:
     def load(cls, path):
         p = tomllib.loads(Path(path).read_text("utf-8"))["plan"]
         warnings = tuple(p["warning_percent"])
-        if (not warnings or tuple(sorted(set(warnings))) != warnings
-                or not all(type(x) is int and 1 <= x <= 100 for x in warnings)
-                or type(p["auto_export"]) is not bool
-                or not 1 <= p["auto_percent"] <= 100
-                or not 1 <= p["page_messages"] <= 500
-                or not 1 <= p["max_history_pages"] <= 5000
-                or type(p["extra_stars"]) is not int or p["extra_stars"] < 0):
+        if (
+            not warnings
+            or tuple(sorted(set(warnings))) != warnings
+            or not all(type(x) is int and 1 <= x <= 100 for x in warnings)
+            or type(p["auto_export"]) is not bool
+            or not 1 <= p["auto_percent"] <= 100
+            or not 1 <= p["page_messages"] <= 500
+            or not 1 <= p["max_history_pages"] <= 5000
+            or type(p["extra_stars"]) is not int
+            or p["extra_stars"] < 0
+        ):
             raise ValueError("Неверные ограничения тарифа")
-        return cls(p["version"], gb(p["base_gb"]), gb(p["extra_gb"]), p["extra_stars"],
-                   warnings, p["auto_export"], p["auto_percent"], gb(p["reserve_gb"]),
-                   p["page_messages"], p["max_history_pages"])
+        return cls(
+            p["version"],
+            gb(p["base_gb"]),
+            gb(p["extra_gb"]),
+            p["extra_stars"],
+            warnings,
+            p["auto_export"],
+            p["auto_percent"],
+            gb(p["reserve_gb"]),
+            p["page_messages"],
+            p["max_history_pages"],
+        )
 
     def space(self, path, need=0):
         if shutil.disk_usage(path).free < self.reserve + need:

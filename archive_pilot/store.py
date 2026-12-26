@@ -1,10 +1,11 @@
 """Один локальный архив на подтверждённого владельца, отдельная транзакция на действие."""
-from contextlib import contextmanager
-from dataclasses import asdict, replace
+
 import json
-from pathlib import Path
 import sqlite3
 import time
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+from pathlib import Path
 
 from .history import Message, normalize
 
@@ -34,6 +35,10 @@ CREATE TABLE IF NOT EXISTS heads(
 CREATE TABLE IF NOT EXISTS receipts(
  name TEXT PRIMARY KEY, generation INTEGER, digest TEXT, size INTEGER, automatic INTEGER);
 CREATE TABLE IF NOT EXISTS exported_through(chat INTEGER PRIMARY KEY, mid INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS alert_cycle(id INTEGER PRIMARY KEY CHECK(id=1));
+CREATE TABLE IF NOT EXISTS history_job(
+ id INTEGER PRIMARY KEY CHECK(id=1), chat INTEGER, start INTEGER, upper INTEGER,
+ state TEXT, name TEXT, created INTEGER);
 """
 
 
@@ -72,8 +77,10 @@ class Store:
     def choose(self, cid, add=True, since=None):
         with self.tx() as db:
             if add:
-                db.execute("INSERT OR IGNORE INTO watch(chat,since) VALUES(?,?)",
-                           (cid, since if since is not None else int(time.time())))
+                db.execute(
+                    "INSERT OR IGNORE INTO watch(chat,since) VALUES(?,?)",
+                    (cid, since if since is not None else int(time.time())),
+                )
             else:
                 db.execute("DELETE FROM watch WHERE chat=?", (cid,))
 
@@ -82,14 +89,24 @@ class Store:
             raise PermissionError("Только демонстрационный профиль")
         with self.tx() as db:
             p = self.plan
-            db.execute("INSERT OR IGNORE INTO grants VALUES(?,?,?,?)",
-                       (receipt, p.extra, p.price, p.version))
-            db.execute("UPDATE profile SET blocked=0")
+            item = db.execute(
+                "INSERT OR IGNORE INTO grants VALUES(?,?,?,?)",
+                (receipt, p.extra, p.price, p.version),
+            )
+            if item.rowcount:
+                db.execute("UPDATE profile SET blocked=0")
 
     def quota(self, db):
         p = db.execute("SELECT * FROM profile").fetchone()
         extra = db.execute("SELECT coalesce(sum(bytes),0) FROM grants").fetchone()[0]
         return dict(p) | {"limit": self.plan.base + extra}
+
+    def history_job(self, job=None):
+        with self.tx() as db:
+            if job:
+                db.execute("INSERT OR REPLACE INTO history_job VALUES(1,?,?,?,?,?,?)", job)
+            result = db.execute("SELECT * FROM history_job WHERE id=1").fetchone()
+            return dict(result) if result else None
 
     def status(self, notify=False):
         with self.tx() as db:
@@ -100,21 +117,29 @@ class Store:
                 level = 100
             if notify:
                 db.execute("UPDATE profile SET warned=?", (level,))
-            auto_done = db.execute("SELECT 1 FROM receipts WHERE generation=? AND automatic=1",
-                                   (q["generation"],)).fetchone()
-            return q | {"percent": percent, "warning": level if level > q["warned"] else 0,
-                        "auto_due": bool(self.plan.auto and q["used"] and not auto_done
-                                         and (percent >= self.plan.threshold or q["blocked"])),
-                        "watch": [dict(r) for r in db.execute("SELECT * FROM watch")],
-                        "receipts": [dict(r) for r in db.execute(
-                            "SELECT * FROM receipts ORDER BY rowid DESC LIMIT 5")]}
+            above = percent >= self.plan.threshold or q["blocked"]
+            if not above:
+                db.execute("DELETE FROM alert_cycle")
+            auto_done = db.execute("SELECT 1 FROM alert_cycle").fetchone()
+            return q | {
+                "percent": percent,
+                "warning": level if level > q["warned"] else 0,
+                "auto_due": bool(self.plan.auto and q["used"] and not auto_done and above),
+                "watch": [dict(r) for r in db.execute("SELECT * FROM watch")],
+                "receipts": [
+                    dict(r)
+                    for r in db.execute("SELECT * FROM receipts ORDER BY rowid DESC LIMIT 5")
+                ],
+            }
 
     def mark(self, cid, gap=None, checked=None):
         with self.tx() as db:
             if gap:
                 db.execute("UPDATE watch SET gap=? WHERE chat=?", (gap, cid))
             else:
-                db.execute("UPDATE watch SET checked=? WHERE chat=?", (checked or int(time.time()), cid))
+                db.execute(
+                    "UPDATE watch SET checked=? WHERE chat=?", (checked or int(time.time()), cid)
+                )
 
     def apply(self, update, history=False):
         with self.tx() as db:
@@ -124,8 +149,9 @@ class Store:
             selected = db.execute("SELECT since FROM watch WHERE chat=?", (cid,)).fetchone()
             if not selected:
                 return
-            if ((kind == "updateChatHasProtectedContent" and update["has_protected_content"])
-                or (kind == "updateChatMessageAutoDeleteTime" and update["message_auto_delete_time"])):
+            if (kind == "updateChatHasProtectedContent" and update["has_protected_content"]) or (
+                kind == "updateChatMessageAutoDeleteTime" and update["message_auto_delete_time"]
+            ):
                 self.purge_chat(db, cid)
                 return "protected"
             if kind == "updateDeleteMessages":
@@ -134,8 +160,11 @@ class Store:
                         self.hide(db, cid, mid, "deleted" if update["is_permanent"] else "lost")
                 return
             mid = raw.get("id", update.get("message_id"))
-            head = db.execute("SELECT h.*,e.body FROM heads h LEFT JOIN events e ON h.seq=e.seq "
-                              "WHERE h.chat=? AND h.mid=?", (cid, mid)).fetchone()
+            head = db.execute(
+                "SELECT h.*,e.body FROM heads h LEFT JOIN events e ON h.seq=e.seq "
+                "WHERE h.chat=? AND h.mid=?",
+                (cid, mid),
+            ).fetchone()
             if head and head["status"] != "visible":
                 return
             old = Message(**json.loads(head["body"])) if head else None
@@ -147,9 +176,13 @@ class Store:
                     return
                 if msg.sent < selected[0] and not old:
                     return
-                if history and not old and db.execute(
-                    "SELECT 1 FROM exported_through WHERE chat=? AND mid>=?", (cid, mid)
-                ).fetchone():
+                if (
+                    history
+                    and not old
+                    and db.execute(
+                        "SELECT 1 FROM exported_through WHERE chat=? AND mid>=?", (cid, mid)
+                    ).fetchone()
+                ):
                     return
                 if old and history and msg.edited <= head["edited"]:
                     return
@@ -159,8 +192,9 @@ class Store:
                     if msg.edited > head["edited"]:
                         return self.record(db, cid, mid, "edited", None, msg.edited)
                     return
-                return self.record(db, cid, mid, "history" if history else "received",
-                                   msg, msg.edited or msg.sent)
+                return self.record(
+                    db, cid, mid, "history" if history else "received", msg, msg.edited or msg.sent
+                )
             if not old:
                 if kind in ("updateMessageContent", "updateMessageEdited"):
                     db.execute("UPDATE watch SET gap='unknown edit' WHERE chat=?", (cid,))
@@ -169,9 +203,17 @@ class Store:
                 return self.record(db, cid, mid, "edited", None, update["edit_date"])
             if kind == "updateMessageContent":
                 data = update["new_content"]
-                if data["@type"] not in {"messageText", "messagePhoto", "messageVideo",
-                                         "messageVoiceNote", "messageAudio", "messageDocument",
-                                         "messageSticker", "messageAnimation", "messageVideoNote"}:
+                if data["@type"] not in {
+                    "messageText",
+                    "messagePhoto",
+                    "messageVideo",
+                    "messageVoiceNote",
+                    "messageAudio",
+                    "messageDocument",
+                    "messageSticker",
+                    "messageAnimation",
+                    "messageVideoNote",
+                }:
                     self.hide(db, cid, mid, "restricted")
                     return
                 text = data.get("text", data.get("caption", {})).get("text", "")
@@ -188,13 +230,17 @@ class Store:
             db.execute("UPDATE watch SET gap='quota' WHERE chat=?", (cid,))
             return "full"
         self.plan.space(self.root, weight)
-        cursor = db.execute("INSERT INTO events(chat,mid,kind,received,remote,body,weight) "
-                            "VALUES(?,?,?,?,?,?,?)",
-                            (cid, mid, kind, time.time_ns(), remote, payload, weight))
+        cursor = db.execute(
+            "INSERT INTO events(chat,mid,kind,received,remote,body,weight) VALUES(?,?,?,?,?,?,?)",
+            (cid, mid, kind, time.time_ns(), remote, payload, weight),
+        )
         if msg:
-            db.execute("""INSERT INTO heads VALUES(?,?,?,?,'visible')
+            db.execute(
+                """INSERT INTO heads VALUES(?,?,?,?,'visible')
                 ON CONFLICT(chat,mid) DO UPDATE SET seq=excluded.seq,
-                edited=max(heads.edited,excluded.edited)""", (cid, mid, cursor.lastrowid, msg.edited))
+                edited=max(heads.edited,excluded.edited)""",
+                (cid, mid, cursor.lastrowid, msg.edited),
+            )
         else:
             db.execute("UPDATE heads SET edited=? WHERE chat=? AND mid=?", (remote, cid, mid))
         db.execute("UPDATE profile SET used=used+?,generation=generation+1", (weight,))
@@ -208,16 +254,22 @@ class Store:
             return
         db.execute("DELETE FROM heads WHERE chat=? AND mid=?", key)
         db.execute("DELETE FROM events WHERE chat=? AND mid=?", key)
-        item = db.execute("INSERT INTO events(chat,mid,kind,received,weight) VALUES(?,?,?,?,0)",
-                          (cid, mid, status, time.time_ns()))
+        item = db.execute(
+            "INSERT INTO events(chat,mid,kind,received,weight) VALUES(?,?,?,?,0)",
+            (cid, mid, status, time.time_ns()),
+        )
         db.execute("INSERT INTO heads VALUES(?,?,?,0,?)", (*key, item.lastrowid, status))
-        db.execute("UPDATE profile SET generation=generation+1,used=(SELECT coalesce(sum(weight),0) "
-                   "FROM events),blocked=0")
+        db.execute(
+            "UPDATE profile SET generation=generation+1,used=(SELECT coalesce(sum(weight),0) "
+            "FROM events),blocked=0"
+        )
 
     @staticmethod
     def purge_chat(db, cid):
         db.execute("DELETE FROM heads WHERE chat=?", (cid,))
         db.execute("DELETE FROM events WHERE chat=?", (cid,))
         db.execute("DELETE FROM watch WHERE chat=?", (cid,))
-        db.execute("UPDATE profile SET generation=generation+1,used=(SELECT coalesce(sum(weight),0) "
-                   "FROM events),blocked=0")
+        db.execute(
+            "UPDATE profile SET generation=generation+1,used=(SELECT coalesce(sum(weight),0) "
+            "FROM events),blocked=0"
+        )

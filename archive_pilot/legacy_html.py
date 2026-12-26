@@ -1,6 +1,6 @@
 """HTML исходного Business-бота, строки 449–487 и 1165–2125. Только локальный рендеринг."""
+
 import base64
-from datetime import datetime
 import html
 import json
 import os
@@ -17,18 +17,18 @@ def _plain_from_saved_content(value):
 
 
 def _forward_block(m) -> str:
-    raw = None  # Пилот не принимает внешние ссылки и пересылки
+    raw = getattr(m, "forward_json", None)
     if not raw:
         return ""
     try:
         data = json.loads(raw)
-    except Exception:
+    except (TypeError, ValueError, AttributeError):
         return ""
     if not isinstance(data, dict):
         return ""
     name = html.escape(str(data.get("name") or "неизвестно"))
     url = data.get("url") or ""
-    if url:
+    if isinstance(url, str) and url.startswith("https://t.me/"):
         who = f'<a href="{html.escape(str(url), quote=True)}" target="_blank" rel="noopener">{name}</a>'
     else:
         who = f"<b>{name}</b>"
@@ -36,13 +36,14 @@ def _forward_block(m) -> str:
     extra = f' <span class="fwd-sig">{html.escape(str(sig))}</span>' if sig else ""
     return f'<div class="fwd"><span class="fwd-label">Переслано от</span> {who}{extra}</div>'
 
+
 def _current_and_past_edits(m):
     history = []
     try:
         parsed = json.loads(getattr(m, "edit_history", None) or "[]")
         if isinstance(parsed, list):
             history = ["" if x is None else str(x) for x in parsed]
-    except Exception:
+    except (TypeError, ValueError, AttributeError):
         history = []
     compact = []
     for item in history:
@@ -55,6 +56,7 @@ def _current_and_past_edits(m):
         return compact[-1] or stored, []
     return stored, []
 
+
 def _utf16_to_py_index(value: str, offset: int) -> int:
     units = 0
     for i, ch in enumerate(value):
@@ -63,78 +65,99 @@ def _utf16_to_py_index(value: str, offset: int) -> int:
             return i + (units == offset)
     return len(value)
 
+
 def _render_saved_text(value: str, entities_json: str) -> str:
     """Safe Telegram formatting renderer for exported HTML."""
     plain = _plain_from_saved_content(value or "")
     if not plain:
         return ""
     try:
-        entities = []  # Форматирование отключено до проверки URL
-    except Exception:
+        entities = json.loads(entities_json or "[]")
+    except (TypeError, ValueError, AttributeError):
         entities = []
     if not entities:
         return html.escape(plain).replace("\n", "<br>")
-    spans=[]
+    spans = []
     for e in entities:
         try:
-            st=_utf16_to_py_index(plain,int(e.get("offset",0)))
-            en=_utf16_to_py_index(plain,int(e.get("offset",0))+int(e.get("length",0)))
-            if en>st: spans.append((st,en,e))
-        except Exception:
-            pass
+            st = _utf16_to_py_index(plain, int(e.get("offset", 0)))
+            en = _utf16_to_py_index(plain, int(e.get("offset", 0)) + int(e.get("length", 0)))
+            if en > st:
+                spans.append((st, en, e))
+        except (TypeError, ValueError, AttributeError):
+            continue
     if not spans:
-        return html.escape(plain).replace("\n","<br>")
+        return html.escape(plain).replace("\n", "<br>")
     # Render non-overlapping/nested spans recursively.
-    spans.sort(key=lambda x:(x[0],-x[1]))
-    roots=[]; stack=[]
-    for st,en,e in spans:
-        node=[st,en,e,[]]
-        while stack and st>=stack[-1][1]:
+    spans.sort(key=lambda x: (x[0], -x[1]))
+    roots = []
+    stack = []
+    for st, en, e in spans:
+        node = [st, en, e, []]
+        while stack and st >= stack[-1][1]:
             stack.pop()
-        if stack and en<=stack[-1][1]:
+        if stack and en <= stack[-1][1]:
             stack[-1][3].append(node)
         else:
             roots.append(node)
         stack.append(node)
-    def esc(a,b): return html.escape(plain[a:b]).replace("\n","<br>")
+
+    def esc(a, b):
+        return html.escape(plain[a:b]).replace("\n", "<br>")
+
     def render(nodes, start, end):
-        out=[]; cur=start
-        for st,en,e,ch in sorted(nodes,key=lambda n:(n[0],-n[1])):
-            if st<cur or en>end: continue
-            if st>cur: out.append(esc(cur,st))
-            inner=render(ch,st,en) if ch else esc(st,en)
-            typ=e.get("type","")
-            if typ=="bold": inner=f"<strong>{inner}</strong>"
-            elif typ=="italic": inner=f"<em>{inner}</em>"
-            elif typ=="underline": inner=f"<u>{inner}</u>"
-            elif typ=="strikethrough": inner=f"<s>{inner}</s>"
-            elif typ=="spoiler": inner=f'<span class="spoiler">{inner}</span>'
-            elif typ=="code": inner=f"<code>{inner}</code>"
-            elif typ=="pre": inner=f"<pre>{inner}</pre>"
-            elif typ in ("blockquote","expandable_blockquote"): inner=f'<blockquote class="tg-quote">{inner}</blockquote>'
-            elif typ=="text_link":
-                u=html.escape(str(e.get("url","")),quote=True); inner=f'<a href="{u}" rel="noopener noreferrer">{inner}</a>'
-            elif typ=="url":
-                u=html.escape(plain[st:en],quote=True); inner=f'<a href="{u}" rel="noopener noreferrer">{inner}</a>'
-            elif typ=="mention":
-                u=html.escape(plain[st:en].lstrip("@"),quote=True); inner=f'<a href="https://t.me/{u}" rel="noopener noreferrer">{inner}</a>'
-            elif typ=="text_mention":
-                user=e.get("user") or {}; uid=user.get("id") if isinstance(user,dict) else None
-                if uid: inner=f'<a href="tg://user?id={int(uid)}">{inner}</a>'
-            elif typ=="custom_emoji":
-                cid=html.escape(str(e.get("custom_emoji_id","")),quote=True)
-                inner=f'<span class="custom-emoji" data-emoji-id="{cid}">{inner}</span>'
+        out = []
+        cur = start
+        for st, en, e, ch in sorted(nodes, key=lambda n: (n[0], -n[1])):
+            if st < cur or en > end:
+                continue
+            if st > cur:
+                out.append(esc(cur, st))
+            inner = render(ch, st, en) if ch else esc(st, en)
+            typ = e.get("type", "")
+            if typ == "bold":
+                inner = f"<strong>{inner}</strong>"
+            elif typ == "italic":
+                inner = f"<em>{inner}</em>"
+            elif typ == "underline":
+                inner = f"<u>{inner}</u>"
+            elif typ == "strikethrough":
+                inner = f"<s>{inner}</s>"
+            elif typ == "spoiler":
+                inner = f'<span class="spoiler">{inner}</span>'
+            elif typ == "code":
+                inner = f"<code>{inner}</code>"
+            elif typ == "pre":
+                inner = f"<pre>{inner}</pre>"
+            elif typ in ("blockquote", "expandable_blockquote"):
+                inner = f'<blockquote class="tg-quote">{inner}</blockquote>'
+            elif typ == "text_link" and str(e.get("url", "")).startswith(("https://", "http://")):
+                u = html.escape(str(e.get("url", "")), quote=True)
+                inner = f'<a href="{u}" rel="noopener noreferrer">{inner}</a>'
+            elif typ == "url" and plain[st:en].startswith(("https://", "http://")):
+                u = html.escape(plain[st:en], quote=True)
+                inner = f'<a href="{u}" rel="noopener noreferrer">{inner}</a>'
+            elif typ == "mention":
+                u = html.escape(plain[st:en].lstrip("@"), quote=True)
+                inner = f'<a href="https://t.me/{u}" rel="noopener noreferrer">{inner}</a>'
+            elif typ == "text_mention":
+                user = e.get("user") or {}
+                uid = user.get("id") if isinstance(user, dict) else None
+                if uid:
+                    inner = f'<a href="tg://user?id={int(uid)}">{inner}</a>'
+            elif typ == "custom_emoji":
+                cid = html.escape(str(e.get("custom_emoji_id", "")), quote=True)
+                inner = f'<span class="custom-emoji" data-emoji-id="{cid}">{inner}</span>'
             if ch:
                 # render() already includes children but must preserve text between them.
                 pass
-            out.append(inner); cur=en
-        if cur<end: out.append(esc(cur,end))
+            out.append(inner)
+            cur = en
+        if cur < end:
+            out.append(esc(cur, end))
         return "".join(out)
-    return render(roots,0,len(plain))
 
-def _slug_token(token: str) -> str:
-    import re
-    return re.sub(r"[^0-9A-Za-zА-Яа-яЁё_-]+", "_", token).strip("_")
+    return render(roots, 0, len(plain))
 
 
 def build_html_export(
@@ -148,70 +171,46 @@ def build_html_export(
     На iPhone достаточно открыть один файл — без папки media/.
     embed_map: {local_path: data_uri} — подготовить через _prepare_embed_map.
     """
-    import re
-    from collections import Counter
-
     embed_map = embed_map or {}
-
-    # Индекс для просмотра/поиска без JavaScript. В Telegram Files это особенно важно:
-    # ссылки-якоря и CSS :target/:has продолжают работать даже в урезанном viewer.
-    stopwords = {
-        "это", "как", "так", "вот", "для", "что", "когда", "где", "кто", "она", "они",
-        "его", "ее", "ему", "им", "мы", "вы", "меня", "тебя", "тут", "там", "уже", "ещё",
-        "еще", "или", "если", "из", "на", "по", "за", "от", "до", "не", "ни", "да", "нет",
-        "но", "а", "и", "в", "во", "с", "со", "о", "об", "у", "к", "ко", "же", "бы",
-        "то", "ли", "ну", "я", "ты", "он", "the", "and", "for", "with", "that", "this",
-        "you", "are", "not", "was", "but", "from", "have", "has"
-    }
-    token_re = re.compile(r"[0-9A-Za-zА-Яа-яЁё_]{3,}")
-    token_counter = Counter()
-    message_tokens = {}
-    for i, m in enumerate(messages):
-        source = re.sub(r"<[^>]+>", " ", m.content or "").lower()
-        toks = {t for t in token_re.findall(source) if t not in stopwords and not t.isdigit()}
-        message_tokens[i] = toks
-        token_counter.update(toks)
-    indexed_tokens = []  # не создаём сотни CSS-фильтров: это заметно ускоряет большие экспорты
-    indexed_set = set(indexed_tokens)
-    word_index = []
-    date_counter = Counter(m.created_at.strftime("%Y-%m-%d") for m in messages)
-    date_index = []
-    for d in sorted(date_counter, reverse=True):
-        dt = datetime.strptime(d, "%Y-%m-%d")
-        slug = d.replace("-", "_")
-        date_index.append(f'<a class="word-chip" href="#date_{slug}">{dt.strftime("%d.%m.%Y")} <span>{date_counter[d]}</span></a>')
-    date_index_html = "".join(date_index)
-    for tok in indexed_tokens:
-        slug = _slug_token(tok)
-        if not slug:
-            continue
-        word_index.append(
-            f'<label class="word-chip" for="wf_{slug}">'
-            f'<input type="checkbox" class="wf" id="wf_{slug}">'
-            f'{html.escape(tok)} <span>{token_counter[tok]}</span></label>'
-        )
-    word_index_html = '<span class="word-hint">Поиск доступен через 🔎</span>'
 
     def clean_text(s: str) -> str:
         return _plain_from_saved_content(s or "").strip()
 
     avatar_colors = [
-        "#e57373", "#f06292", "#ba68c8", "#9575cd", "#7986cb",
-        "#64b5f6", "#4fc3f7", "#4dd0e1", "#4db6ac", "#81c784",
-        "#ffb74d", "#ff8a65",
+        "#e57373",
+        "#f06292",
+        "#ba68c8",
+        "#9575cd",
+        "#7986cb",
+        "#64b5f6",
+        "#4fc3f7",
+        "#4dd0e1",
+        "#4db6ac",
+        "#81c784",
+        "#ffb74d",
+        "#ff8a65",
     ]
 
     def get_avatar_color(name: str) -> str:
         idx = sum(ord(c) for c in (name or "?")) % len(avatar_colors)
         return avatar_colors[idx]
 
-    from urllib.parse import quote
     bg_light_uri = "data:image/jpeg;base64," + _EXPORT_BG_LIGHT_B64
     bg_dark_uri = "data:image/jpeg;base64," + _EXPORT_BG_DARK_B64
 
     months_ru = [
-        "января", "февраля", "марта", "апреля", "мая", "июня",
-        "июля", "августа", "сентября", "октября", "ноября", "декабря",
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
     ]
 
     msg_html_items = []
@@ -259,11 +258,19 @@ def build_html_export(
                 badges = []
                 for rk, rc in reactions.items():
                     if int(rc or 0) > 0:
-                        label = "⭐" if rk == "⭐" else (rk.replace("custom:", "✨") if str(rk).startswith("custom:") else rk)
-                        badges.append(f'<span class="reaction-badge">{html.escape(str(label))} <b>{int(rc)}</b></span>')
+                        label = (
+                            "⭐"
+                            if rk == "⭐"
+                            else (
+                                rk.replace("custom:", "✨") if str(rk).startswith("custom:") else rk
+                            )
+                        )
+                        badges.append(
+                            f'<span class="reaction-badge">{html.escape(str(label))} <b>{int(rc)}</b></span>'
+                        )
                 if badges:
-                    reactions_html = '<div class="reactions">' + "".join(badges) + '</div>'
-        except Exception:
+                    reactions_html = '<div class="reactions">' + "".join(badges) + "</div>"
+        except (TypeError, ValueError, AttributeError):
             reactions_html = ""
 
         mtype_category = "text"
@@ -330,7 +337,7 @@ def build_html_export(
                             '<div class="tgs-fallback-icon">✦</div>'
                             '<div class="tgs-fallback-text">Анимированный стикер</div>'
                             '<div class="tgs-fallback-sub">Превью недоступно для этого стикера</div>'
-                            '</div>'
+                            "</div>"
                         )
                 else:
                     media_html = (
@@ -345,7 +352,7 @@ def build_html_export(
                     media_html = (
                         f'<div class="media-wrap gif-wrap">'
                         f'<img src="{data_uri}" alt="GIF" loading="lazy" decoding="async">'
-                        f'</div>'
+                        f"</div>"
                     )
                 elif is_video_file:
                     media_html = (
@@ -359,7 +366,7 @@ def build_html_export(
                         f'<a class="file-row" href="{data_uri}" download="animation">'
                         '<div class="file-icon">GIF</div><div class="file-meta">'
                         '<div class="file-name">Анимация</div><div class="file-size">скачать исходник</div>'
-                        '</div></a>'
+                        "</div></a>"
                     )
             elif mt == "video_note":
                 mtype_category = "media"
@@ -379,7 +386,7 @@ def build_html_export(
                 media_html = (
                     f'<div class="voice-native">'
                     f'<audio controls playsinline preload="metadata" src="{data_uri}">'
-                    f'</audio></div>'
+                    f"</audio></div>"
                 )
             else:
                 mtype_category = "file"
@@ -397,7 +404,7 @@ def build_html_export(
             mtype_category = "file"
             media_html = (
                 f'<div class="media-badge">📎 {html.escape(str(m.media_type).upper())}'
-                f' — файл не удалось встроить</div>'
+                f" — файл не удалось встроить</div>"
             )
 
         current_text, past_edits = _current_and_past_edits(m)
@@ -411,11 +418,17 @@ def build_html_export(
         reply_id = getattr(m, "reply_to_msg_id", None)
         if reply_id:
             target = next((x for x in messages if getattr(x, "msg_id", None) == reply_id), None)
-            reply_sender = getattr(m, "reply_to_sender", None) or (clean_text(target.sender_info) if target else "Сообщение")
-            reply_text = getattr(m, "reply_to_text", None) or (_plain_from_saved_content(target.content) if target else "Медиа")
+            reply_sender = getattr(m, "reply_to_sender", None) or (
+                clean_text(target.sender_info) if target else "Сообщение"
+            )
+            reply_text = getattr(m, "reply_to_text", None) or (
+                _plain_from_saved_content(target.content) if target else "Медиа"
+            )
             reply_text = reply_text[:117] + "…" if len(reply_text) > 120 else reply_text
-            reply_html = (f'<a class="reply-preview" href="#msg-{reply_id}"><span class="reply-bar"></span>'
-                          f'<span class="reply-main"><b>{html.escape(reply_sender)}</b><span>{html.escape(reply_text or "Медиа")}</span></span></a>')
+            reply_html = (
+                f'<a class="reply-preview" href="#msg-{reply_id}"><span class="reply-bar"></span>'
+                f'<span class="reply-main"><b>{html.escape(reply_sender)}</b><span>{html.escape(reply_text or "Медиа")}</span></span></a>'
+            )
 
         edit_html = ""
         if past_edits:
@@ -430,9 +443,7 @@ def build_html_export(
         forward_html = _forward_block(m)
 
         time_str = m.created_at.strftime("%H:%M")
-        del_icon = (
-            '<span class="del-mark" title="Удалено">🗑</span>' if m.is_deleted else ""
-        )
+        del_icon = '<span class="del-mark" title="Удалено">🗑</span>' if m.is_deleted else ""
         ticks = ""
         if is_owner:
             # One check = sent. Two checks only when a trustworthy read_state is stored.
@@ -441,18 +452,15 @@ def build_html_export(
                     '<svg class="ticks" width="17" height="12" viewBox="0 0 17 12" aria-label="прочитано" fill="none">'
                     '<path d="M1 6 4.4 9.4 10 3.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>'
                     '<path d="M6.3 6 9.7 9.4 16 2.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>'
-                    '</svg>'
+                    "</svg>"
                 )
             else:
                 ticks = (
                     '<svg class="ticks" width="11" height="10" viewBox="0 0 11 10" aria-label="отправлено" fill="none">'
                     '<path d="M1 5 4.2 8.2 10 1.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>'
-                    '</svg>'
+                    "</svg>"
                 )
-        meta = (
-            f'<span class="meta">{del_icon}'
-            f'<span class="time">{time_str}</span>{ticks}</span>'
-        )
+        meta = f'<span class="meta">{del_icon}<span class="time">{time_str}</span>{ticks}</span>'
 
         avatar_html = ""
         if not is_owner:
@@ -467,15 +475,9 @@ def build_html_export(
                     f"{html.escape(initial)}</div>"
                 )
 
-        word_classes = " ".join(
-            f"has-word-{_slug_token(t)}" for t in sorted(message_tokens.get(idx, set()) & indexed_set)
-            if _slug_token(t)
-        )
-        row_word_class = f" {word_classes}" if word_classes else ""
-
         if is_sticker_only or is_round_only:
             item = (
-                f'<div id="msg-{m.msg_id}" class="msg-row {row_cls}{deleted_cls} {row_date_cls}{row_word_class}" '
+                f'<div id="msg-{m.msg_id}" class="msg-row {row_cls}{deleted_cls} {row_date_cls}" '
                 f'data-cat="{mtype_category}" data-del="{1 if m.is_deleted else 0}" '
                 f'data-search="{html.escape(_plain_from_saved_content(m.content or ""), quote=True)}">'
                 f"{avatar_html}"
@@ -484,12 +486,10 @@ def build_html_export(
             )
         else:
             name_html = (
-                f'<div class="sender">{html.escape(display_name)}</div>'
-                if not is_owner
-                else ""
+                f'<div class="sender">{html.escape(display_name)}</div>' if not is_owner else ""
             )
             item = (
-                f'<div id="msg-{m.msg_id}" class="msg-row {row_cls}{deleted_cls} {row_date_cls}{row_word_class}" '
+                f'<div id="msg-{m.msg_id}" class="msg-row {row_cls}{deleted_cls} {row_date_cls}" '
                 f'data-cat="{mtype_category}" data-del="{1 if m.is_deleted else 0}" '
                 f'data-search="{html.escape(_plain_from_saved_content(m.content or ""), quote=True)}">'
                 f"{avatar_html}"
@@ -504,21 +504,6 @@ def build_html_export(
         for cls, uri in seen_avatar_cls.items()
     )
     body = "\n".join(msg_html_items)
-    nojs_rules = [
-        'body:has(.wf:checked) .msg-row { display: none !important; }',
-    ]
-    for tok in indexed_tokens:
-        slug = _slug_token(tok)
-        if slug:
-            nojs_rules.append(
-                f'body:has(#wf_{slug}:checked) .msg-row.has-word-{slug} {{ display: flex !important; }}'
-            )
-    date_rules = []
-    for d in date_counter:
-        slug = d.replace("-", "_")
-        date_rules.append(f'body:has(#date_{slug}:target) .msg-row:not(.date-{slug}) {{ display:none !important; }}')
-        date_rules.append(f'body:has(#date_{slug}:target) .date-sep:not(#date_{slug}) {{ display:none !important; }}')
-    nojs_css = "\n".join(date_rules)
     title_esc = html.escape(chat_title or "Чат")
     initial_h = html.escape((chat_title or "Ч")[0].upper())
     header_avatar_uri = embed_map.get("__peer_avatar__") or embed_map.get("__chat_avatar__")

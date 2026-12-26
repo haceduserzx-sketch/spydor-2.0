@@ -1,10 +1,11 @@
 """Хранилище готовых файлов. Квитанция основана на прочитанных обратно байтах."""
+
+import os
+import re
 from contextlib import contextmanager
 from hashlib import sha256
-import os
 from pathlib import Path
-import re
-from typing import Protocol, BinaryIO, ContextManager
+from typing import BinaryIO, ContextManager, Protocol
 
 
 class Destination(Protocol):

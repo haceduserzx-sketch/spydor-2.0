@@ -1,8 +1,9 @@
 """Контрольная сверка дополняет поток событий, без имитации открытия чата."""
+
 import asyncio
 import time
 
-from .history import pages, check_chat
+from .history import ProtectedChat, check_chat, pages
 from .td import TelegramError
 
 
@@ -15,9 +16,14 @@ async def watch(client, store, export, seconds=0, interval=120):
     if not chats:
         raise ValueError("Сначала добавьте диалог")
     active = set()
-    kinds = {"updateNewMessage", "updateMessageEdited", "updateMessageContent",
-             "updateDeleteMessages", "updateChatHasProtectedContent",
-             "updateChatMessageAutoDeleteTime"}
+    kinds = {
+        "updateNewMessage",
+        "updateMessageEdited",
+        "updateMessageContent",
+        "updateDeleteMessages",
+        "updateChatHasProtectedContent",
+        "updateChatMessageAutoDeleteTime",
+    }
 
     async def handle(obj):
         if obj["@type"] not in kinds:
@@ -36,12 +42,20 @@ async def watch(client, store, export, seconds=0, interval=120):
             try:
                 await check_chat(client, cid)
                 active.add(cid)
-            except PermissionError:
-                await run(store.apply, {"@type":"updateChatHasProtectedContent",
-                                        "chat_id":cid, "has_protected_content":True})
-            except TelegramError:
+            except ProtectedChat:
+                await run(
+                    store.apply,
+                    {
+                        "@type": "updateChatHasProtectedContent",
+                        "chat_id": cid,
+                        "has_protected_content": True,
+                    },
+                )
+            except (PermissionError, TelegramError):
                 await run(store.mark, cid, "access")
-                raise
+                print("Не удалось проверить доступ к диалогу", cid, flush=True)
+        if not active:
+            raise RuntimeError("Нет доступных диалогов для мониторинга")
         while active and time.monotonic() < deadline:
             if time.monotonic() >= check_at:
                 for cid in list(active):
@@ -49,13 +63,15 @@ async def watch(client, store, export, seconds=0, interval=120):
                     start = max(cursor["since"], (cursor["checked"] or 0) - 300)
                     began = int(time.time())
                     try:
-                        async for pack, note in pages(client, cid, start,
-                                                      max_pages=store.plan.max_pages):
+                        async for pack, note in pages(
+                            client, cid, start, max_pages=store.plan.max_pages
+                        ):
                             if note == "boundary":
                                 await run(store.mark, cid, "unconfirmed boundary")
                             for raw in pack:
-                                state = await run(store.apply, {"@type":"updateNewMessage",
-                                                              "message":raw}, True)
+                                state = await run(
+                                    store.apply, {"@type": "updateNewMessage", "message": raw}, True
+                                )
                                 if state == "full":
                                     break
                             else:
@@ -64,9 +80,14 @@ async def watch(client, store, export, seconds=0, interval=120):
                         else:
                             cursor["checked"] = began
                             await run(store.mark, cid, None, began)
-                    except PermissionError:
-                        await handle({"@type":"updateChatHasProtectedContent",
-                                      "chat_id":cid, "has_protected_content":True})
+                    except ProtectedChat:
+                        await handle(
+                            {
+                                "@type": "updateChatHasProtectedContent",
+                                "chat_id": cid,
+                                "has_protected_content": True,
+                            }
+                        )
                     except (TimeoutError, RuntimeError) as error:
                         await run(store.mark, cid, "incomplete")
                         if not isinstance(error, TelegramError) or error.code != 429:
@@ -76,11 +97,19 @@ async def watch(client, store, export, seconds=0, interval=120):
             if time.monotonic() >= notify_at:
                 q = await run(store.status, True)
                 if q["warning"]:
-                    print(f"Квота {q['percent']}%. Проверьте выгрузку или увеличьте объём.",
-                          "Есть пропуски!" if q["blocked"] else "", flush=True)
+                    print(
+                        f"Квота {q['percent']}%. Проверьте выгрузку или увеличьте объём.",
+                        "Есть пропуски!" if q["blocked"] else "",
+                        flush=True,
+                    )
                 if q["auto_due"]:
-                    result = await run(export, store, True)
-                    print("Автовыгрузка проверена", result, flush=True)
+                    try:
+                        result = await run(export, store, True)
+                        print("Автовыгрузка проверена", result, flush=True)
+                    except (OSError, ValueError) as exc:
+                        print("Автовыгрузка не подтверждена. Данные сохранены.", exc, flush=True)
+                        notify_at = time.monotonic() + 60
+                        continue
                 notify_at = time.monotonic() + 5
             await client.poll()
     finally:

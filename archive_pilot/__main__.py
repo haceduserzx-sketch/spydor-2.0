@@ -1,0 +1,182 @@
+"""Команды личного локального пилота."""
+
+import argparse
+import asyncio
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zipfile import BadZipFile
+
+from .config import Plan
+from .demo import demo
+from .export import check_snapshot, one_off, snapshot
+from .history import check_chat, normalize, pages
+from .local import profile, single_instance
+from .monitor import watch
+from .storage import Directory
+from .store import Store
+from .td import Client, Native, parameters
+
+
+def cli():
+    parser = argparse.ArgumentParser(
+        description="Личный архив. Только собственный тестовый аккаунт."
+    )
+    parser.add_argument("--config", default=Path(__file__).resolve().parent.parent / "pilot.toml")
+    parser.add_argument("--owner", type=int, default=0, help="Ваш числовой Telegram ID. 0 — демо")
+    parser.add_argument("--out", type=Path, help="Приватная папка готовых выгрузок")
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action, help_text in {
+        "probe": "Проверить библиотеку без входа",
+        "demo": "Создать два тестовых архива",
+        "login": "Подключить свой тестовый аккаунт",
+        "logout": "Завершить сессию Telegram",
+        "dialogs": "Список диалогов",
+        "status": "Состояние локального архива",
+        "snapshot": "Проверенная выгрузка всех версий архива",
+        "retry": "Повторить последнюю незавершённую выгрузку по сохранённому плану",
+    }.items():
+        sub.add_parser(action, help=help_text)
+    sub.add_parser("grant-demo", help="Добавить тестовый пакет").add_argument("receipt")
+    for action in ("add", "remove", "history", "export"):
+        cmd = sub.add_parser(action)
+        cmd.add_argument("chat", type=int)
+        if action in ("history", "export"):
+            cmd.add_argument("--start", help="Первая дата YYYY-MM-DD UTC")
+            cmd.add_argument("--end", help="Последняя дата YYYY-MM-DD UTC")
+    for action in ("verify", "clean"):
+        cmd = sub.add_parser(action)
+        cmd.add_argument("name")
+        if action == "clean":
+            cmd.add_argument("--confirm-sha256", required=True)
+    sub.add_parser("monitor").add_argument("--seconds", type=int, default=0)
+    return parser.parse_args()
+
+
+def dates(args):
+    def midnight(value):
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+
+    lower = int(midnight(args.start).timestamp()) if args.start else 0
+    upper = int((midnight(args.end) + timedelta(days=1)).timestamp()) if args.end else None
+    if upper is not None and lower >= upper:
+        raise ValueError("Конечная дата раньше начальной")
+    return lower, upper
+
+
+def output(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=2), flush=True)
+
+
+async def telegram(args, store, dest):
+    settings = parameters(store.root)
+    api = Client(Native())
+    try:
+        await api.login(settings, store.owner)
+        a = args.action
+        if a == "login":
+            return {"connected": store.owner}
+        if a == "logout":
+            await api.close(logout=True)
+            return {"logged_out": True}
+        if a == "dialogs":
+            async for chat in api.dialogs():
+                output({k: chat[k] for k in ("id", "title", "type")})
+            return
+        if a == "add":
+            await check_chat(api, args.chat)
+            await asyncio.to_thread(store.choose, args.chat)
+            return store.status()
+        if a == "monitor":
+            if args.seconds < 0:
+                raise ValueError("Укажите неотрицательное время")
+            print("Мониторинг запущен. Для остановки нажмите Ctrl+C", flush=True)
+            await watch(api, store, lambda s, auto: snapshot(s, dest, auto), args.seconds)
+            return store.status()
+        if a == "snapshot":
+            with store.tx() as db:
+                chats = [r[0] for r in db.execute("SELECT DISTINCT chat FROM heads")]
+            for chat in chats:
+                await check_chat(api, chat)
+            return await asyncio.to_thread(snapshot, store, dest)
+        if a == "retry":
+            job = store.history_job()
+            if not job or job["state"] != "pending":
+                raise ValueError("Нет незавершённой выгрузки")
+            return await one_off(api, store, dest, job["chat"], job["start"], job["upper"])
+        start, end = dates(args)
+        if a == "export":
+            return await one_off(api, store, dest, args.chat, start, end)
+        async for group, note in pages(api, args.chat, start, end, store.plan.max_pages):
+            for raw in group:
+                m = normalize(raw)
+                if m:
+                    output({"id": m.mid, "utc": m.sent, "text": m.text, "type": m.kind})
+            if note != "page":
+                print("Граница истории не подтверждена")
+    finally:
+        await api.close()
+
+
+async def run(args):
+    if args.action == "probe":
+        client = Client(Native())
+        try:
+            return await client.call("getOption", name="version")
+        finally:
+            await client.close()
+    if args.owner < 0:
+        raise ValueError("Неверный ID владельца")
+    plan = Plan.load(args.config)
+    root = profile(args.owner)
+    folder = (args.out or root.parent / "exports" / root.name).resolve()
+    if folder == root or root in folder.parents:
+        raise ValueError("Каталог выдачи должен быть вне рабочей базы")
+    with single_instance(root):
+        db = Store(root, args.owner, plan)
+        dest = Directory(folder, plan)
+        print("Каталог выдачи:", dest.root)
+        action = args.action
+        if action == "demo":
+            return await demo(db, dest)
+        if action == "grant-demo":
+            db.test_grant(args.receipt)
+            return db.status()
+        if action == "status":
+            return db.status() | {"last_export": db.history_job()}
+        if action == "remove":
+            db.choose(args.chat, False)
+            return db.status()
+        if action == "snapshot" and not args.owner:
+            return snapshot(db, dest)
+        if action in ("verify", "clean"):
+            if root.stat().st_dev == folder.stat().st_dev:
+                print("Внимание! Выгрузка и база на одном томе. Сохраните отдельную копию.")
+            return check_snapshot(
+                db, dest, args.name, confirm=getattr(args, "confirm_sha256", None)
+            )
+        if not args.owner:
+            raise ValueError("Нужен --owner с ID собственного тестового аккаунта")
+        return await telegram(args, db, dest)
+
+
+def main():
+    if os.name != "nt":
+        os.umask(0o077)
+    try:
+        result = asyncio.run(run(cli()))
+        if result is not None:
+            output(result)
+    except KeyboardInterrupt:
+        print("Работа остановлена")
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, BadZipFile) as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
