@@ -117,6 +117,12 @@ class MessengerTests(unittest.TestCase):
         self.assertEqual((row["reply"], row["text"]), (1, "Да"))
         self.assertEqual([row], self.call("history", archive=True)["rows"])
         self.assertGreater(self.db.status()["used"], 0)
+        self.api.chats[106][row["id"]]["ephemeral_content"] = {"@type": "ephemeralMessageContent"}
+        self.assertEqual(
+            self.call("history", archive=True)["rows"], [{"restricted": True, "temporary": True}]
+        )
+        self.assertEqual(self.db.status()["used"], 0)
+        self.assertFalse(self.call("history", archive=True)["rows"])
         self.call("watch", enabled=False)
         self.assertEqual(len(self.api.chats[106]), before + 1)
 
