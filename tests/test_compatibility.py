@@ -25,6 +25,14 @@ class Compatibility(unittest.TestCase):
             for k, n in re.findall(r'^.*id="p(\d+)".*?\| [^|]+ \| (\d+) \|', transfer, re.M)
         }
         self.assertEqual(counts, expected)
+        self.assertEqual(len(expected), 24)
+        for row in transfer.splitlines():
+            if '<a id="p' not in row:
+                continue
+            references = re.findall(r"\[`(test_\w+)`\]\((tests/test_\w+\.py)\)", row)
+            self.assertTrue(references, row)
+            for name, test in references:
+                self.assertIn("def " + name + "(", Path(test).read_text("utf8"))
         if path := os.getenv("SPYDOR_ORIGINAL"):
             data = Path(path).read_bytes()
             self.assertIn(hashlib.sha256(data).hexdigest().upper(), transfer)

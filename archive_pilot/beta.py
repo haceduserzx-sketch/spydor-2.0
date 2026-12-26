@@ -3,6 +3,8 @@
 import argparse
 import asyncio
 import os
+import ssl
+import sys
 import time
 from contextlib import AsyncExitStack
 from getpass import getpass
@@ -150,10 +152,27 @@ async def run(args):
             or url.fragment
         ):
             raise ValueError("Укажите точный HTTPS origin без пути")
+    if not 1 <= args.port <= 65535:
+        raise ValueError("Некорректный порт")
+    if args.cert or args.key or not args.check:
+        if not (args.cert and args.key):
+            raise ValueError("Нужны --cert и --key")
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(args.cert, args.key)
+    base = home() / "closed-beta"
+    disk = next(p for p in (base, *base.parents) if p.is_dir())
+    plan.space(disk, 5_000_000 * len(roster.scopes))
+    if args.check:
+        print(
+            f"Профилей {len(roster.scopes)}, разрешённых связей {sum(map(len, roster.scopes.values()))}, "
+            f"квота {plan.base} байт, резерв {plan.reserve + plan.shared_margin} байт. "
+            f"TLS {'проверена пара' if args.cert else 'пара не указана'}. Без входа и запуска сервера."
+        )
+        return
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise RuntimeError("Нужен личный терминал")
     token = getpass("Токен отдельного бота закрытого теста Mini App: ").strip()
     if not token:
         raise ValueError("Не задан токен закрытой беты")
-    base = home() / "closed-beta"
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     async with AsyncExitStack() as stack:
         stack.enter_context(single_instance(base))
@@ -194,8 +213,13 @@ def main():
     parser.add_argument(
         "--config", type=Path, default=Path(__file__).resolve().parent.parent / "pilot.toml"
     )
-    parser.add_argument("--cert", type=Path, required=True)
-    parser.add_argument("--key", type=Path, required=True)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Проверить настройки и резерв без входа и запуска сервера",
+    )
+    parser.add_argument("--cert", type=Path)
+    parser.add_argument("--key", type=Path)
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--origin", help="Доверенный HTTPS origin закрытого прокси")
     if os.name != "nt":

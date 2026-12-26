@@ -128,7 +128,8 @@ async def make_plan(app, cid, p):
 
 
 class Jobs:
-    def __init__(self):
+    def __init__(self, heavy):
+        self.heavy = heavy
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spydor-zip")
         self.current = {}
         self.lock = threading.Lock()
@@ -196,7 +197,7 @@ class Jobs:
         options.avatar = avatar
         options.progress = progress
         try:
-            with guard:
+            with guard, self.heavy:
                 auth()
                 result = asyncio.run(
                     one_off(

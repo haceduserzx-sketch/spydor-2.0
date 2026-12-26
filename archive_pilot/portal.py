@@ -35,9 +35,9 @@ class Portal:
         self.locks = {k: threading.RLock() for k in profiles}
         self.views = {}
         self.root = Path(root)
-        self.jobs = Jobs()
-        self.origin = None
         self.heavy = threading.BoundedSemaphore(1)
+        self.jobs = Jobs(self.heavy)
+        self.origin = None
         self.mutex = threading.RLock()
         self.retired = set()
 
