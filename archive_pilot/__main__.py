@@ -101,6 +101,8 @@ async def telegram(args, store, dest):
         a = args.action
         if a == "login":
             return {"connected": store.owner}
+        if a == "reissue":
+            return await launch(args,store,dest)
         if a == "picker":
             await check_chat(api, args.chat)
             return await launch(args, store, dest, api)
@@ -188,7 +190,7 @@ async def run(args):
         action = args.action
         if action == "demo":
             return await demo(db, dest)
-        if action == "reissue":
+        if action == "reissue" and not args.owner:
             return await launch(args, db, dest)
         if action == "picker" and not args.owner:
             if args.chat != 106 or not set(args.ids) <= {1, 2}:

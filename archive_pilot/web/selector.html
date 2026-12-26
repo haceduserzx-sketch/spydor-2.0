@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spydor · Разовая выгрузка</title>
+<style>
+:root{color-scheme:light dark;--bg:#eff3f8;--fg:#172b40;--panel:white;--muted:#536679;--accent:#146bb7}
+@media(prefers-color-scheme:dark){:root{--bg:#111d2a;--fg:#edf6ff;--panel:#1d3043;--muted:#aac2db;--accent:#1974be}}
+body{margin:auto;padding:28px 18px;max-width:32rem;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
+h1{font-size:1.55rem;margin:4px 0} p,small{color:var(--muted)} strong{letter-spacing:.1em}
+section{background:var(--panel);border-radius:16px;margin:18px 0;padding:16px}
+#choices{max-height:38vh;overflow:auto} label{display:flex;align-items:center;gap:10px;padding:9px 0}
+input{width:20px;height:20px;accent-color:var(--accent)}
+select,button{font:inherit;color:inherit;width:100%;padding:12px;border-radius:12px}
+select{background:var(--panel);border:1px solid var(--muted)}
+button{color:white;background:var(--accent);border:none;font-weight:600;cursor:pointer;margin-top:12px}
+button:disabled{opacity:.55;cursor:default}#status{display:block;margin:14px 0}
+</style>
+<script src="/download.js" defer></script>
+</head>
+<body>
+<strong>SPYDOR</strong>
+<h1>Разовая выгрузка</h1>
+<p>Отметьте сообщения из разрешённого набора. Постоянная квота не расходуется.</p>
+<section>
+<b>Сообщения</b>
+<div id="choices"></div>
+<label for="format">Формат</label>
+<select id="format">
+<option value="html">HTML с поиском</option>
+<option value="both">HTML и оригиналы</option>
+<option value="media">Только оригиналы</option>
+</select>
+</section>
+<small>Один оригинал выдаётся отдельным файлом. Для архива распакуйте ZIP и откройте index.html.</small>
+<button id="prepare" disabled>Подготовить</button>
+<button id="save" hidden>Скачать на устройство</button>
+<output id="status" role="status" aria-live="polite"></output>
+</body>
+</html>

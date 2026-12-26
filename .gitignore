@@ -7,6 +7,9 @@ __pycache__/
 .venv/
 *.zip
 *.html
+!archive_pilot/web/selector.html
+*.pem
+*.key
 downloads/
 var/
 .pytest_cache/
