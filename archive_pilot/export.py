@@ -1,0 +1,193 @@
+"""Порционная запись с проверкой каждого файла и повторной сверкой перед очисткой."""
+import asyncio
+from dataclasses import asdict
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import sqlite3
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from uuid import uuid4
+from zipfile import ZipFile, ZIP_DEFLATED
+
+from .history import normalize, pages, check_chat
+from .legacy_html import build_html_export
+from .storage import Destination, fingerprint
+from .store import encode
+
+
+def event_line(row):
+    item = dict(row)
+    if item["body"]:
+        item["body"] = json.loads(item["body"])
+    return encode(item) + b"\n"
+
+
+def timeline(db):
+    return db.execute("SELECT * FROM events ORDER BY seq")
+
+
+def view(row):
+    m = json.loads(row[0])
+    return SimpleNamespace(msg_id=m["mid"], sender_id=m["sender"],
+                           sender_info=str(m["sender"]), content=m["text"],
+                           created_at=datetime.fromtimestamp(m["sent"], timezone.utc),
+                           local_path=None, media_type="text" if m["kind"] == "messageText"
+                           else m["kind"].removeprefix("message").lower(), is_deleted=False)
+
+
+def pack(destination: Destination, store, rows, meta, estimate, events=None):
+    name = meta["type"] + "-" + uuid4().hex + ".zip"
+    files = {}
+    total = 0
+    links = []
+    with destination.writing(name, estimate) as stream:
+        with ZipFile(stream, "w", compression=ZIP_DEFLATED, compresslevel=2) as archive:
+            def put(path, data):
+                archive.writestr(path, data)
+                files[path] = sha256(data).hexdigest()
+
+            if events is not None:
+                digest = sha256()
+                count = 0
+                with archive.open("events.jsonl", "w", force_zip64=True) as out:
+                    for event in events:
+                        line = event_line(event)
+                        out.write(line)
+                        digest.update(line)
+                        count += 1
+                meta["events"] = count
+                files["events.jsonl"] = digest.hexdigest()
+            batch = []
+            current = None
+
+            def flush():
+                if not batch:
+                    return
+                path = f"part-{len(links)+1:05d}.html"
+                title = f"Чат {current} · UTC · часть {len(links)+1}"
+                html = build_html_export(title, batch, store.owner)
+                put(path, html.encode())
+                links.append(f'<li><a href="{path}">{title} ({len(batch)})</a></li>')
+                batch.clear()
+
+            for body, chat in rows:
+                if current != chat or len(batch) >= store.plan.part:
+                    flush()
+                current = chat
+                batch.append(view((body,)))
+                total += 1
+            flush()
+            put("index.html", ('<!doctype html><meta charset="utf-8"><title>Архив</title>'
+                               f'<h1>Архив · {total} сообщений</h1><p>Текст и подписи. '
+                               'Вложения не скачивались.</p><ol>' + "".join(links) + '</ol>').encode())
+            meta.update(owner=store.owner, messages=total, files=files)
+            put_manifest = encode(meta)
+            archive.writestr("manifest.json", put_manifest)
+        stream.flush()
+        expected = fingerprint(stream)
+    verify(destination, name, expected, meta)
+    return name, expected
+
+
+def verify(destination, name, expected, meta=None, db=None):
+    with destination.reading(name) as stream:
+        if fingerprint(stream) != expected:
+            raise ValueError("Копия повреждена или заменена")
+        with ZipFile(stream) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            if meta is not None and meta != manifest:
+                raise ValueError("Изменён манифест")
+            files = manifest["files"]
+            if sorted(archive.namelist()) != sorted([*files, "manifest.json"]):
+                raise ValueError("Состав ZIP отличается от плана")
+            for path, digest in files.items():
+                with archive.open(path) as part:
+                    if fingerprint(part)[0] != digest:
+                        raise ValueError("Не совпала контрольная сумма части")
+            if db is not None:
+                if manifest["type"] != "snapshot":
+                    raise ValueError("Разовый экспорт не подтверждает очистку")
+                with archive.open("events.jsonl") as part:
+                    for row in timeline(db):
+                        if part.readline() != event_line(row):
+                            raise ValueError("Состав архива изменился")
+                    if part.read(1):
+                        raise ValueError("Лишние строки в выгрузке")
+            return manifest
+
+
+def snapshot(store, destination, automatic=False):
+    with store.tx() as db:
+        q = store.quota(db)
+        n = db.execute("SELECT count(*) FROM events").fetchone()[0]
+        if not n:
+            raise ValueError("Нет записей для выгрузки")
+        meta = dict(type="snapshot", generation=q["generation"], automatic=automatic)
+        rows = db.execute("""SELECT e.body,h.chat FROM heads h JOIN events e ON h.seq=e.seq
+            WHERE h.status='visible' ORDER BY h.chat,h.mid""")
+        estimate = q["used"] * 5 + (n // store.plan.part + 6) * 1_500_000
+        name, (digest, size) = pack(destination, store, rows, meta, estimate, timeline(db))
+        if meta["events"] != n:
+            raise ValueError("Число записей не совпало")
+        db.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",
+                   (name, q["generation"], digest, size, int(automatic)))
+        return name
+
+
+def check_snapshot(store, destination, name, *, confirm=None):
+    with store.tx() as db:
+        receipt = db.execute("SELECT * FROM receipts WHERE name=?", (name,)).fetchone()
+        if not receipt:
+            raise ValueError("Нет квитанции этого владельца")
+        q = store.quota(db)
+        if receipt["generation"] != q["generation"]:
+            raise ValueError("Архив изменился. Нужна свежая копия")
+        manifest = verify(destination, name, (receipt["digest"], receipt["size"]), db=db)
+        if manifest["owner"] != store.owner or manifest["generation"] != q["generation"]:
+            raise PermissionError("Неверный владелец или поколение")
+        if confirm is not None:
+            if confirm != receipt["digest"]:
+                raise ValueError("Подтвердите точный SHA-256 выбранной копии")
+            db.execute("""INSERT INTO exported_through SELECT chat,max(mid) FROM heads
+                WHERE status='visible' GROUP BY chat
+                ON CONFLICT(chat) DO UPDATE SET mid=max(mid,excluded.mid)""")
+            db.execute("DELETE FROM heads")
+            db.execute("DELETE FROM events")
+            db.execute("UPDATE profile SET generation=generation+1, used=0, blocked=0, warned=0")
+        return {"sha256": receipt["digest"], "events": manifest["events"],
+                "messages": manifest["messages"], "cleaned": confirm is not None}
+
+
+async def one_off(client, store, destination, cid, start=0, end=None):
+    with TemporaryDirectory(dir=store.root) as tmp:
+        db = sqlite3.connect(tmp + "/staging.sqlite", check_same_thread=False)
+        try:
+            db.execute("CREATE TABLE rows(mid INTEGER PRIMARY KEY,body BLOB)")
+            skipped = size = count = 0
+            boundary = False
+            async for pack_rows, note in pages(client, cid, start, end, store.plan.max_pages):
+                boundary |= note == "boundary"
+                items = []
+                for raw in pack_rows:
+                    message = normalize(raw)
+                    if not message:
+                        skipped += 1
+                        continue
+                    body = encode(asdict(message))
+                    size += len(body)
+                    count += 1
+                    items.append((message.mid, body))
+                store.plan.space(store.root, size + 65536)
+                await asyncio.to_thread(db.executemany, "INSERT INTO rows VALUES(?,?)", items)
+            await check_chat(client, cid)
+            meta = dict(type="history", chat=cid, start=start, end=end, skipped=skipped,
+                        unconfirmed_boundary=boundary)
+            def render():
+                rows = db.execute("SELECT body,? FROM rows ORDER BY mid", (cid,))
+                estimate = size * 4 + (count // store.plan.part + 1) * 1_500_000
+                return pack(destination, store, rows, meta, estimate)[0]
+            name = await asyncio.to_thread(render)
+            return {"name": name, "count": count, "skipped": skipped, "boundary": boundary}
+        finally:
+            db.close()

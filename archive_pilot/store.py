@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS heads(
  status TEXT NOT NULL,PRIMARY KEY(chat,mid));
 CREATE TABLE IF NOT EXISTS receipts(
  name TEXT PRIMARY KEY, generation INTEGER, digest TEXT, size INTEGER, automatic INTEGER);
+CREATE TABLE IF NOT EXISTS exported_through(chat INTEGER PRIMARY KEY, mid INTEGER NOT NULL);
 """
 
 
@@ -145,6 +146,10 @@ class Store:
                         self.hide(db, cid, mid, "restricted")
                     return
                 if msg.sent < selected[0] and not old:
+                    return
+                if history and not old and db.execute(
+                    "SELECT 1 FROM exported_through WHERE chat=? AND mid>=?", (cid, mid)
+                ).fetchone():
                     return
                 if old and history and msg.edited <= head["edited"]:
                     return
