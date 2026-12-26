@@ -51,9 +51,15 @@ async def check_chat(client, cid, *, linked=False):
         raise ProtectedChat("Диалог защищён или настроено автоудаление")
     typ = chat.get("type", {})
     group_ok = cid in getattr(client, "approved_groups", ()) and (
-        typ.get("@type") == "chatTypeBasicGroup"
-        or (typ.get("@type") == "chatTypeSupergroup" and typ.get("is_channel") is False)
+        typ.get("@type") == "chatTypeBasicGroup" or typ.get("@type") == "chatTypeSupergroup"
     )
+    if group_ok and typ.get("is_channel"):
+        group = await client.call("getSupergroup", supergroup_id=typ["supergroup_id"])
+        if (group.get("usernames") or {}).get("active_usernames") or group.get("restriction_info"):
+            raise PermissionError("Разрешены только закрытые тестовые каналы без ограничений")
+        sponsored = await client.call("getChatSponsoredMessages", chat_id=cid)
+        if sponsored.get("messages") != []:
+            raise PermissionError("Канал требует поддержки спонсорских сообщений")
     if (
         (linked or group_ok)
         and chat["id"] == cid
@@ -95,7 +101,7 @@ def normalize(raw, *, linked=False):
     if sender.get("@type") == "messageSenderUser":
         sender_id = sender["user_id"]
     elif (
-        linked
+        (linked or (raw.get("is_channel_post") is True and raw["chat_id"] < 0))
         and sender.get("@type") == "messageSenderChat"
         and sender.get("chat_id") == raw["chat_id"]
     ):

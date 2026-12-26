@@ -203,7 +203,7 @@ class Jobs:
                     one_off(
                         app.api,
                         app.store,
-                        app.dest,
+                        app.vault,
                         plan["chat"],
                         ids=plan["ids"],
                         mode=plan["format"],
@@ -212,9 +212,8 @@ class Jobs:
                     )
                 )
                 auth()
-                target = app.dest.path(result["name"])
+                target = app.vault.path(result["name"])
                 if status["stop"].is_set():
-                    target.unlink(missing_ok=True)
                     raise InterruptedError
                 file = app.delivery.issue(app.store.owner, target)
                 app.trusted_download[file["url"].removeprefix(app.delivery.origin)] = plan["chat"]

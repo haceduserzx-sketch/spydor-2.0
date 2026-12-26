@@ -110,7 +110,25 @@ class Download(unittest.TestCase):
                 self.assertEqual(res.status, 206)
                 self.assertEqual(res.getheader("Content-Type"), "image/jpeg")
                 self.assertEqual(len(res.read()), 64)
+
+            def select(action, **params):
+                return json.load(post("/select", dict(action=action, chat=107, **params), token))
+
+            file = select("export", ids=[2], format="both")["file"]
+            archive = file["url"]
+            headers = {"Cookie": token}
+            self.assertEqual(self.request(archive, headers={"Cookie": other}).status, 404)
+            self.assertEqual(self.request(archive, "HEAD", headers).status, 200)
+            with self.request(archive, headers=headers | {"Range": "bytes=0-63"}) as res:
+                first = res.read()
+                self.assertEqual(len(first), 64)
+            self.assertIsNone(select("deliveries")["items"][0]["expires"])
+            with self.request(archive, headers=headers | {"Range": "bytes=64-"}) as res:
+                digest = hashlib.sha256(first + res.read()).hexdigest()
+            self.assertIsNone(select("deliveries")["items"][0]["expires"])
+            self.assertTrue(select("receive", name=file["file_name"], digest=digest)["expires"])
             self.assertEqual(post("/select", dict(action="logout"), token).status, 200)
+            self.assertEqual(self.request(archive, headers=headers).status, 404)
             self.assertEqual(self.request(url, headers={"Cookie": token}).status, 404)
 
     @unittest.skipUnless(os.getenv("SPYDOR_CHROME"), "Нужен изолированный Chrome")
@@ -122,7 +140,7 @@ class Download(unittest.TestCase):
         )
         pin = base64.b64encode(hashlib.sha256(key).digest()).decode()
         prefix = "window.Telegram={WebApp:{ready(){},initData:" + json.dumps(init(106)) + "}};"
-        driver = """
+        driver = r"""
         window.addEventListener("load",async()=>{
           const pick=(root,t)=>[...document.querySelectorAll(root+" button")].find(b=>b.textContent.includes(t));
           const wait=async(test)=>{for(let i=0;i<200;i++){if(test())return;await new Promise(r=>setTimeout(r,25));}throw Error("timeout");};
@@ -140,6 +158,12 @@ class Download(unittest.TestCase):
           document.querySelector("#back").click();
           await pick("aside","Профиль").onclick();
           if(!pick("#sheet","30 дней"))return;
+          mark("storage");
+          await pick("#sheet","500 МБ · 40 XTR").onclick();
+          await pick("#sheet","Подтвердить тест").onclick();
+          if(!document.querySelector("#quota").textContent.replace(/\s/g,"").includes("1500МБ"))return;
+          await pick("#sheet","Выдача ZIP").onclick();
+          if(!document.querySelector("#sheet").textContent.includes("24 часа"))return;
           document.querySelector("#sheet").close();
           mark("admin");
           await pick("aside","Админ").onclick();

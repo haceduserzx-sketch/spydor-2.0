@@ -1,7 +1,9 @@
 """Хранилище готовых файлов. Квитанция основана на прочитанных обратно байтах."""
 
+import json
 import os
 import re
+import time
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -77,3 +79,71 @@ def fingerprint(stream):
     while data := stream.read(256 * 1024):
         digest.update(data)
     return digest.hexdigest(), stream.tell()
+
+
+class Vault(Directory):
+    """Только серверные ZIP беты. Пользовательские каталоги CLI не обслуживаются."""
+
+    lifetime = 86400
+
+    def __init__(self, store):
+        if (
+            store.vault.resolve().parent != store.root.parent.resolve()
+            or store.vault.is_symlink()
+            or store.vault.is_junction()
+        ):
+            raise PermissionError
+        super().__init__(store.vault, store.plan)
+        self.store = store
+
+    @staticmethod
+    def register(db, name, digest, size, scope):
+        db.execute(
+            """INSERT INTO deliveries(name,digest,size,scope,created)
+          VALUES(?,?,?,?,?)""",
+            (name, digest, size, json.dumps(sorted(set(scope))), time.time()),
+        )
+
+    @classmethod
+    def entry(cls, db, name):
+        row = db.execute(
+            "SELECT * FROM deliveries WHERE name=? AND removed IS NULL AND revoked=0", (name,)
+        ).fetchone()
+        if not row or (
+            row["confirmed"] is not None and row["confirmed"] + cls.lifetime <= time.time()
+        ):
+            raise PermissionError("Копия недоступна")
+        return dict(row)
+
+    @classmethod
+    def confirm(cls, db, name, digest):
+        row = cls.entry(db, name)
+        if digest != row["digest"]:
+            raise ValueError("Сверьте SHA-256 полученного ZIP")
+        db.execute(
+            "UPDATE deliveries SET confirmed=coalesce(confirmed,?) WHERE name=?",
+            (time.time(), name),
+        )
+        return cls.entry(db, name)["confirmed"] + cls.lifetime
+
+    def expire(self):
+        with self.store.tx() as db:
+            due = db.execute(
+                """SELECT name,digest,size FROM deliveries
+               WHERE removed IS NULL AND confirmed IS NOT NULL AND confirmed<=?""",
+                (time.time() - self.lifetime,),
+            ).fetchall()
+            for name, digest, size in due:
+                try:
+                    path = self.path(name)
+                    if path.exists():
+                        with path.open("rb") as stream:
+                            if fingerprint(stream) != (digest, size):
+                                continue
+                        path.unlink()
+                    db.execute(
+                        "UPDATE deliveries SET removed=?,scope='[]' WHERE name=?",
+                        (time.time(), name),
+                    )
+                except (OSError, ValueError):
+                    continue

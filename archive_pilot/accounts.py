@@ -127,6 +127,10 @@ class Account:
             orders=orders,
             prices=self.prices(state["discount"]),
             used=q["used"],
+            message_bytes=q["message_bytes"],
+            media_bytes=q["media_bytes"],
+            pending_media=q["pending_media"],
+            quota_blocked=bool(q["blocked"]),
             limit=q["limit"],
             active=state["expires"] > now(),
         )

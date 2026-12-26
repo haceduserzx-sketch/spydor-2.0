@@ -136,7 +136,7 @@ with single_instance(root), scratch(root,"stage") as tmp:
         self.assertGreater(self.s.status()["used"], 0)
 
     def test_plan_and_exact_limit(self):
-        self.assertEqual(500000000, self.plan.base)
+        self.assertEqual(1_000_000_000, self.plan.base)
         self.assertEqual(3000000000, Plan.load("pilot.toml").reserve)
         used = self.s.status()["used"]
         self.s.plan = replace(self.plan, base=used)

@@ -15,7 +15,7 @@ from .history import check_chat, disappearing, normalize, pages
 from .legacy_html import build_html_export
 from .local import scratch
 from .media import permitted, stage, sticker_thumbnail
-from .storage import Destination, fingerprint
+from .storage import Destination, Vault, fingerprint
 from .store import encode
 
 
@@ -61,7 +61,9 @@ def view(row):
     )
 
 
-def pack(destination: Destination, store, rows, meta, estimate, events=None, staged=None):
+def pack(
+    destination: Destination, store, rows, meta, estimate, events=None, staged=None, originals=None
+):
     name = meta["type"] + "-" + uuid4().hex + ".zip"
     files = {}
     total = 0
@@ -130,7 +132,11 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None, sta
                 ):
                     if not asset or asset in files:
                         continue
-                    source = staged / asset
+                    source = (
+                        store.asset_path(asset.removeprefix("media/"))
+                        if events is not None
+                        else staged / asset
+                    )
                     digest = sha256()
                     info = ZipInfo(asset)
                     info.compress_type = ZIP_STORED
@@ -143,6 +149,8 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None, sta
                     batch.append(entry)
                 total += 1
             flush()
+            if originals and any(files.get(k) != v for k, v in originals.items()):
+                raise ValueError("Повреждено сохранённое вложение")
             put(
                 "index.html",
                 (
@@ -180,6 +188,10 @@ def verify(destination, name, expected, meta=None, db=None):
             if db is not None:
                 if manifest["type"] != "snapshot":
                     raise ValueError("Разовый экспорт не подтверждает очистку")
+                for name_, size, digest in db.execute("SELECT name,size,digest FROM assets"):
+                    member = "media/" + name_
+                    if files.get(member) != digest or archive.getinfo(member).file_size != size:
+                        raise ValueError("Вложение отсутствует или повреждено")
                 with archive.open("events.jsonl") as part:
                     for row in timeline(db):
                         if part.readline() != event_line(row):
@@ -201,9 +213,16 @@ def snapshot_rows(db):
                 (chat, mid),
             )
         ]
+        data = json.loads(body)
         if len(set(versions)) > 1:
-            body = encode(dict(json.loads(body), versions=versions[::-1]))
-        yield body, chat
+            data["versions"] = versions[::-1]
+        for key, name in db.execute(
+            "SELECT part,name FROM assets WHERE chat=? AND mid=?", (chat, mid)
+        ):
+            data[key] = "media/" + name
+        if data["kind"] != "messageText" and "asset" not in data:
+            data["failure"] = "unavailable"
+        yield encode(data), chat
 
 
 def snapshot(store, destination, automatic=False):
@@ -214,14 +233,26 @@ def snapshot(store, destination, automatic=False):
             raise ValueError("Нет записей для выгрузки")
         meta = dict(type="snapshot", generation=q["generation"], automatic=automatic)
         rows = snapshot_rows(db)
-        estimate = q["used"] * 5 + (n // store.plan.part + 6) * 1_500_000
-        name, (digest, size) = pack(destination, store, rows, meta, estimate, timeline(db))
+        expected = {"media/" + r[0]: r[1] for r in db.execute("SELECT name,digest FROM assets")}
+        meta["missing"] = {
+            f"{cid}/{mid}": "pending"
+            for cid, mid in db.execute("SELECT chat,mid FROM pending_media")
+        }
+        estimate = (
+            q["message_bytes"] * 5 + q["media_bytes"] + (n // store.plan.part + 6) * 1_500_000
+        )
+        name, (digest, size) = pack(
+            destination, store, rows, meta, estimate, timeline(db), originals=expected
+        )
         if meta["events"] != n:
             raise ValueError("Число записей не совпало")
         db.execute(
             "INSERT INTO receipts VALUES(?,?,?,?,?)",
             (name, q["generation"], digest, size, int(automatic)),
         )
+        if isinstance(destination, Vault):
+            scope = [r[0] for r in db.execute("SELECT DISTINCT chat FROM heads")]
+            destination.register(db, name, digest, size, scope)
         if automatic:
             db.execute("INSERT OR IGNORE INTO alert_cycle VALUES(1)")
         return name
@@ -241,6 +272,8 @@ def check_snapshot(store, destination, name, *, confirm=None):
         if confirm is not None:
             if confirm != receipt["digest"]:
                 raise ValueError("Подтвердите точный SHA-256 выбранной копии")
+            if isinstance(destination, Vault):
+                destination.confirm(db, name, confirm)
             before = store.disk()
             store.plan.space(store.root, before["db_bytes"] + 65536)
             db.execute(
@@ -261,6 +294,7 @@ def check_snapshot(store, destination, name, *, confirm=None):
             "sha256": receipt["digest"],
             "events": manifest["events"],
             "messages": manifest["messages"],
+            "missing": len(manifest.get("missing", {})),
             "cleaned": confirm is not None,
         }
     if confirm is not None:
@@ -273,9 +307,12 @@ def check_snapshot(store, destination, name, *, confirm=None):
             before=before,
             after=after,
             db_reclaimed=before["db_bytes"] - after["db_bytes"],
+            media_reclaimed=before["media_bytes"] - after["media_bytes"],
             free_delta=after["free_bytes"] - before["free_bytes"],
         )
-        result["space_released"] = result["db_reclaimed"] > 0 and result["free_delta"] > 0
+        result["space_released"] = (
+            result["db_reclaimed"] + result["media_reclaimed"] > 0 and result["free_delta"] > 0
+        )
     return result
 
 
@@ -453,6 +490,8 @@ async def _stage_history(
             await check_chat(client, cid, linked=linked)
             if ids and not count:
                 raise PermissionError("Нет доступных сообщений из выбранных")
+            if isinstance(destination, Vault) and mode == "media" and not media_size:
+                raise ValueError("Нет доступных файлов")
             meta = dict(
                 type="history",
                 chat=cid,
@@ -473,7 +512,13 @@ async def _stage_history(
                 estimate = (
                     size * 4 + (count // meta.get("page_size", store.plan.part) + 1) * 1_500_000
                 )
-                return pack(destination, store, rows, meta, estimate + media_size, staged=base)[0]
+                name, (digest, length) = pack(
+                    destination, store, rows, meta, estimate + media_size, staged=base
+                )
+                if isinstance(destination, Vault):
+                    with store.tx() as ledger:
+                        destination.register(ledger, name, digest, length, [cid])
+                return name
 
             worker = asyncio.create_task(asyncio.to_thread(render))
             try:

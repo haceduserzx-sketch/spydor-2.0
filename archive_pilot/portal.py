@@ -1,6 +1,7 @@
 """Маршрутизация закрытой беты. Субъект определяется только проверенным входом."""
 
 import asyncio
+import json
 import os
 import secrets
 import shutil
@@ -8,10 +9,12 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 from .accounts import Account, audit, integer, line, notice, now
+from .capture import enable
 from .convert import convert
-from .export import check_snapshot, snapshot
+from .export import check_snapshot, snapshot, verify
 from .gate import Gate
 from .history import check_chat, normalize
 from .issued import periods, reissue
@@ -19,7 +22,7 @@ from .jobs import Jobs, avatar, day, make_plan
 from .media import permitted, stage, sticker_thumbnail
 from .messenger import Messenger
 from .presentation import comparison
-from .storage import Directory
+from .storage import Vault
 
 
 class Portal:
@@ -40,6 +43,32 @@ class Portal:
         self.origin = None
         self.mutex = threading.RLock()
         self.retired = set()
+        self.vaults = {}
+        for uid, (_, store) in profiles.items():
+            enable(store)
+            self.vaults[uid] = Vault(store)
+            self.import_receipts(store, self.vaults[uid])
+            self.vaults[uid].expire()
+
+    @staticmethod
+    def import_receipts(store, vault):
+        # У старых снимков нет достоверного времени получения. Срок не запускаем.
+        with store.tx() as db:
+            for name, digest, size in db.execute("""SELECT name,digest,size FROM receipts
+                   WHERE name NOT IN (SELECT name FROM deliveries)""").fetchall():
+                try:
+                    meta = verify(vault, name, (digest, size))
+                    if meta["type"] != "snapshot" or meta["owner"] != store.owner:
+                        continue
+                    with (
+                        ZipFile(vault.path(name)) as archive,
+                        archive.open("events.jsonl") as stream,
+                    ):
+                        scope = {json.loads(line)["chat"] for line in stream}
+                    if scope:
+                        vault.register(db, name, digest, size, scope)
+                except (OSError, ValueError, KeyError, BadZipFile):
+                    continue
 
     def close(self):
         self.jobs.close()
@@ -54,6 +83,15 @@ class Portal:
 
     def sweep(self):
         """Отзыв ссылок немедленный, уборка — под блокировкой владельца."""
+        for uid, vault in self.vaults.items():
+            if self.locks[uid].acquire(False):
+                try:
+                    vault.expire()
+                except (OSError, sqlite3.Error):
+                    # Отказ диска не должен останавливать уборку других профилей.
+                    continue
+                finally:
+                    self.locks[uid].release()
         with self.mutex:
             for token, app in list(self.views.items()):
                 try:
@@ -136,6 +174,8 @@ class Portal:
             actor == target and self.roster.send,
         )
         app.delivery.origin = self.origin
+        app.vault = self.vaults[target]
+        app.delivery.vault = app.vault.root
         app.epoch = epoch
         app.readonly = actor != target
         app.actor = actor
@@ -166,7 +206,11 @@ class Portal:
             for subject in cid if isinstance(cid, tuple) else (cid,):
                 if subject and subject > 0:
                     self.gate.active(subject)
-            return app.delivery.find(path)
+            found = app.delivery.find(path)
+            if found and found[0].parent == app.vault.root:
+                with app.store.tx() as db:
+                    app.vault.entry(db, found[0].name)
+            return found
         except (PermissionError, KeyError):
             return None
 
@@ -345,7 +389,54 @@ class Portal:
                 admin=app.actor == self.roster.admin,
             )
         if op == "profile":
-            return acc.summary() | {"receipts": app.store.status()["receipts"]}
+            return acc.summary() | {
+                "receipts": self.current_receipts(app),
+                "disk": app.store.disk(app.dest.root),
+            }
+        if op == "deliveries":
+            with app.store.tx() as db:
+                rows = db.execute(
+                    """SELECT name,size,digest,created,confirmed,scope FROM deliveries
+                  WHERE revoked=0 AND removed IS NULL AND (confirmed IS NULL OR confirmed>?)
+                  ORDER BY created DESC""",
+                    (time.time() - app.vault.lifetime,),
+                ).fetchall()
+            items = []
+            for row in rows:
+                try:
+                    for cid in json.loads(row["scope"]):
+                        self.check_scope(app, cid)
+                except PermissionError:
+                    continue
+                items.append(
+                    dict(
+                        name=row["name"],
+                        size=row["size"],
+                        digest=row["digest"],
+                        created=row["created"],
+                        expires=row["confirmed"] + app.vault.lifetime
+                        if row["confirmed"] is not None
+                        else None,
+                    )
+                )
+            return {"items": items}
+        if op in ("receive", "redownload"):
+            name = p["name"]
+            with app.store.tx() as db:
+                row = app.vault.entry(db, name)
+            scope = tuple(json.loads(row["scope"]))
+            for cid in scope:
+                self.check_scope(app, cid)
+                await check_chat(app.api, cid)
+            with self.heavy:
+                meta = verify(app.vault, name, (row["digest"], row["size"]))
+                if meta["owner"] != uid or self.current(token) is not app:
+                    raise PermissionError
+                with app.store.tx() as db:
+                    app.vault.entry(db, name)
+                    if op == "receive":
+                        return {"expires": app.vault.confirm(db, name, line(p["digest"], 64))}
+                return {"file": self.ticket(app, app.vault.path(name), scope)}
         if op == "settings":
             acc.settings(p)
             return acc.summary()
@@ -418,6 +509,20 @@ class Portal:
                 app.trusted_download[result["file"]["url"].removeprefix(self.origin)] = cid
                 return result
         return await app.dispatch(p)
+
+    @staticmethod
+    def current_receipts(app):
+        with app.store.tx() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    """SELECT r.* FROM receipts r
+              JOIN deliveries d ON d.name=r.name JOIN profile p ON p.generation=r.generation
+              WHERE d.removed IS NULL AND d.revoked=0 AND (d.confirmed IS NULL OR d.confirmed>?)
+              ORDER BY r.rowid DESC LIMIT 5""",
+                    (time.time() - app.vault.lifetime,),
+                )
+            ]
 
     async def material(self, app, p):
         cid = p["chat"]
@@ -512,7 +617,7 @@ class Portal:
     def ticket(self, app, path, cid):
         if not path:
             return {}
-        if path.parent != app.dest.root:
+        if path.parent not in (app.dest.root, app.vault.root):
             target = app.dest.root / (secrets.token_hex(16) + path.suffix)
             if path in app.trusted_download and app.trusted_download[path].exists():
                 target = app.trusted_download[path]
@@ -565,7 +670,10 @@ class Portal:
             except (OSError, sqlite3.Error):
                 return app.status() | {"compacted": False}
             return app.status() | {"compacted": True}
-        destination = Directory(store.root.parent / ("verified-" + str(store.owner)), store.plan)
+        destination = app.vault
+        if op in ("copy", "latest", "clean"):
+            with store.tx() as db:
+                destination.entry(db, p["name"])
         if op == "archives":
             return periods(store, destination, cid, day(p["start"]), day(p["end"]) + 86400)
         if op == "copy":

@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import os
+import sqlite3
 import ssl
 import sys
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .accounts import notice
+from .capture import capture
 from .config import Plan
 from .download import Delivery, serve
 from .export import snapshot
@@ -19,7 +21,6 @@ from .gate import Roster
 from .history import check_chat
 from .local import home, recover_scratch, scratch, single_instance
 from .portal import Portal
-from .storage import Directory
 from .store import Store
 from .td import Client, Native, parameters
 
@@ -41,6 +42,9 @@ def updates(portal, uid):
 
     async def accept(update):
         kind = update["@type"]
+        if kind == "updateMessageSendSucceeded":
+            kind = "updateNewMessage"
+            update = {"@type": kind, "message": update["message"]}
         if kind not in EVENTS:
             return
         cid = update.get("message", update).get("chat_id")
@@ -67,10 +71,25 @@ def updates(portal, uid):
                 if app.store == store:
                     app.delivery.tickets.clear()
                     app.cache.clear()
+            if (
+                (kind == "updateDeleteMessages" and not update.get("from_cache"))
+                or kind == "updateMessageEphemeralContent"
+                or update.get("has_protected_content")
+                or update.get("message_auto_delete_time")
+                or update.get("new_content", {}).get("is_secret")
+            ):
+                with store.tx() as db:
+                    db.execute(
+                        """UPDATE deliveries SET revoked=1 WHERE removed IS NULL AND EXISTS
+                       (SELECT 1 FROM json_each(deliveries.scope) WHERE value=?)""",
+                        (cid,),
+                    )
         watching = any(row["chat"] == cid for row in store.status()["watch"])
-        if not watching:
+        if not watching and not destructive:
             return
         state = store.apply(update)
+        if not watching:
+            return
         if acc.state()["notify"] and (
             state or kind == "updateDeleteMessages" and not update.get("from_cache")
         ):
@@ -95,6 +114,7 @@ def updates(portal, uid):
 
 async def idle(portal):
     next_check = 0
+    next_media = {}
     while True:
         check = time.monotonic() >= next_check
         if check:
@@ -108,6 +128,14 @@ async def idle(portal):
                 if not api.ready:
                     continue
                 await api.poll(immediate=True)
+                if time.monotonic() >= next_media.get(uid, 0) and portal.heavy.acquire(False):
+                    try:
+                        next_media[uid] = time.monotonic() + 1
+                        if not portal.accounts[uid].state()["blocked"]:
+                            if await capture(portal, uid):
+                                next_media[uid] = 0
+                    finally:
+                        portal.heavy.release()
                 if not check or portal.accounts[uid].state()["blocked"]:
                     continue
                 q = store.status(True)
@@ -124,13 +152,13 @@ async def idle(portal):
                             if cid > 0:
                                 portal.gate.active(cid)
                             await check_chat(api, cid)
-                        dest = Directory(store.root.parent / ("verified-" + str(uid)), store.plan)
+                        dest = portal.vaults[uid]
                         name = await asyncio.to_thread(snapshot, store, dest, True)
                         with store.tx() as db:
                             notice(db, "Проверен автоматический снимок " + name)
                     finally:
                         portal.heavy.release()
-            except (OSError, RuntimeError, ValueError) as err:
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as err:
                 print("Проверка профиля", uid, type(err).__name__, flush=True)
             finally:
                 guard.release()

@@ -3,6 +3,7 @@
 from datetime import date, timedelta
 
 from .export import verify
+from .storage import Vault
 
 DAY = 86400
 EPOCH = date(1970, 1, 1)
@@ -45,6 +46,9 @@ def periods(store, destination, chat, start, end):
         if name not in copies:
             available = False
             try:
+                if isinstance(destination, Vault):
+                    with store.tx() as db:
+                        destination.entry(db, name)
                 manifest = verify(destination, name, (row["digest"], row["size"]))
                 available = (
                     manifest.get("owner") == store.owner and manifest.get("type") == "snapshot"

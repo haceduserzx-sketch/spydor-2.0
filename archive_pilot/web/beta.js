@@ -12,7 +12,7 @@ window.SpydorBeta = (() => {
     "body[data-theme=dark]{--bg:#0d1a27;--panel:#182b3e;--fg:#e9f2fe;--muted:#adc4d9;--soft:#243c54;--out:#1c524d;--line:#29445d;color-scheme:dark}",
     "#sheet{max-height:85dvh;overflow:auto;width:min(510px,96vw)}#sheet>div{display:grid;gap:12px}",
     "#sheet label{display:grid;gap:5px;font-weight:550}#sheet input,#sheet select{width:100%}#sheet input[type=checkbox]{width:21px}",
-    "#sheet .line{justify-content:space-between}#sheet pre{padding:12px;border-radius:12px;background:var(--soft)}",
+    "#sheet .line{justify-content:space-between}#sheet pre{padding:12px;border-radius:12px;background:var(--soft);overflow-wrap:anywhere;white-space:pre-wrap}#sheet>div>*{min-width:0;overflow-wrap:anywhere}",
     ".betaTabs{display:flex;gap:6px;flex-wrap:wrap}.betaTabs button{flex:1}.betaTabs button,#sheet button{min-height:44px}",
     ".portrait{width:32px;height:32px;border-radius:50%;object-fit:cover}.preview{max-width:100%;max-height:44vh;border-radius:12px;display:block;margin:8px 0}",
     "article a,#sheet a{color:inherit;text-decoration:underline}article .spoiler{background:var(--fg);color:transparent}article .spoiler:active{color:var(--fg);background:var(--soft)}",
@@ -110,12 +110,16 @@ window.SpydorBeta = (() => {
   const pretty=stamp=>stamp?new Date(stamp*1000).toLocaleString("ru"):"нет";
   const id=()=>crypto.randomUUID();
   async function profile(){
-    const {state:s,prices,inbox,orders,used,limit,active}=await api("profile");
+    const {state:s,prices,inbox,orders,used,limit,active,media_bytes,message_bytes,pending_media,disk,quota_blocked}=await api("profile");
+    quota({...account.quota,used,limit,percent:Math.floor(100*used/limit),blocked:quota_blocked});
     const theme=select({system:"Системная",light:"Светлая",dark:"Тёмная"},s.theme);
     const setting=async(field,value)=>{await api("settings",{field,value});await profile();};
     const inviter=input("number");
     document.body.dataset.theme=s.theme;
     sheet("Профиль",node("b",account.name+" · "+account.owner),node("p","Архив "+mb(used)+" из "+mb(limit)),
+      node("small","Записи "+mb(message_bytes)+" · оригиналы "+mb(media_bytes)+" · ожидают загрузки "+pending_media),
+      node("small","Вне квоты на диске · ZIP "+mb(disk.zip_bytes)+" · временные файлы и кэш "+mb(disk.temporary_bytes)),
+      btn("Выдача ZIP и подтверждение",deliveries,"primary"),
       node("p","Подписка "+(active?"до "+pretty(s.expires):"не активна")+". Скидка "+s.discount+"%."),
       node("small","В закрытой бете доступны все функции. Тестовые XTR не списываются."),
       row(field("Тема",theme),btn("Применить",()=>setting("theme",theme.value))),
@@ -230,6 +234,29 @@ window.SpydorBeta = (() => {
           btn("Подтверждаю удаление",async()=>{quota(await api("forget",{confirm:res.challenge}));panel.close();await load();}));
       }));
   }
+  async function deliveries(){
+    const {items}=await api("deliveries");
+    sheet("Выдача ZIP",node("p","Пока вы не подтвердите получение, копия останется на сервере. После подтверждения она удалится через 24 часа. Исходный архив сохраняется."));
+    if(!items.length)content.append(node("p","Доступных ZIP нет."));
+    for(const entry of items){
+      content.append(btn(pretty(entry.created)+" · "+entry.name.slice(0,15)+" · "+mb(entry.size),async()=>{
+        const {name,digest}=entry;
+        const {file}=await api("redownload",{name});
+        sheet("Получение ZIP",node("p",name),link(file,"Скачать ZIP"),node("pre",digest));
+        if(entry.expires)content.append(node("p","Доступен до "+pretty(entry.expires)));
+        else{
+          const hash=input("text");
+          content.append(node("p","Сохраните файл и вычислите SHA-256 скачанной копии. Если загрузка прервалась, скачайте ZIP заново."),
+            field("SHA-256 полученного ZIP",hash),btn("Подтверждаю получение",async()=>{
+              if(hash.value.trim().toLowerCase()!==digest)throw Error("Хеш не совпал. Проверьте скачанный файл.");
+              const info=await api("receive",{name,digest});
+              sheet("Получение подтверждено",node("p","Серверная копия доступна до "+pretty(info.expires)),btn("К списку ZIP",deliveries));
+            },"primary"));
+        }
+        content.append(btn("Назад",deliveries));
+      }),node("small",entry.expires?"До "+pretty(entry.expires):"Ожидает подтверждения"));
+    }
+  }
   async function copies(){
     const start=input("date"),end=input("date");
     const profileData=await api("profile");
@@ -255,10 +282,11 @@ window.SpydorBeta = (() => {
     const s=await api(name?"latest":"snapshot",{name});
     const digest=input("text");
     sheet("Проверенный снимок",link(s.file,"Скачать все чаты"),node("p","Сообщений — "+s.messages),
-      node("pre",s.sha256),node("p","Сохраните отдельную копию. Очистка удалит все события архива профиля."),
-      field("Для очистки введите SHA-256",digest),btn("Очистить подтверждённый архив",async()=>{
-        if(digest.value!==s.sha256)throw Error("Хеш не совпал");
-        const r=await api("clean",{name:s.name,digest:digest.value});
+      node("pre",s.sha256),node("p","Не загружено вложений или комплектов — "+s.missing+". Сохраните файл и проверьте его SHA-256. Очистка удалит события и оригиналы профиля. ZIP удалится через 24 часа после первого подтверждения."),
+      btn("Подтвердить без очистки",deliveries),
+      field("SHA-256 скачанного снимка",digest),btn("Получил ZIP, очистить архив",async()=>{
+        if(digest.value.trim().toLowerCase()!==s.sha256)throw Error("Хеш не совпал");
+        const r=await api("clean",{name:s.name,digest:s.sha256});
         sheet("Результат",node("p","Удалено событий — "+r.events+". Физическое освобождение места "+(r.space_released?"подтверждено":"не подтверждено")));
         await load();
       }));

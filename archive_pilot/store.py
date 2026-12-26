@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -37,6 +38,20 @@ CREATE TABLE IF NOT EXISTS heads(
  status TEXT NOT NULL,PRIMARY KEY(chat,mid));
 CREATE TABLE IF NOT EXISTS receipts(
  name TEXT PRIMARY KEY, generation INTEGER, digest TEXT, size INTEGER, automatic INTEGER);
+CREATE TABLE IF NOT EXISTS assets(
+ chat INTEGER, mid INTEGER, part TEXT, name TEXT UNIQUE NOT NULL, size INTEGER NOT NULL,
+ digest TEXT NOT NULL, PRIMARY KEY(chat,mid,part),
+ FOREIGN KEY(chat,mid) REFERENCES heads(chat,mid) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS pending_media(
+ chat INTEGER, mid INTEGER, retry INTEGER DEFAULT 0, PRIMARY KEY(chat,mid),
+ FOREIGN KEY(chat,mid) REFERENCES heads(chat,mid) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS garbage(name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS incoming(name TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS retire_asset AFTER DELETE ON assets
+ BEGIN INSERT OR IGNORE INTO garbage VALUES(old.name); END;
+CREATE TABLE IF NOT EXISTS deliveries(
+ name TEXT PRIMARY KEY,digest TEXT NOT NULL,size INTEGER NOT NULL,scope TEXT NOT NULL,
+ created REAL NOT NULL,confirmed REAL,removed REAL,revoked INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS exported_through(chat INTEGER PRIMARY KEY, mid INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS alert_cycle(id INTEGER PRIMARY KEY CHECK(id=1));
 CREATE TABLE IF NOT EXISTS issued(
@@ -51,6 +66,9 @@ class Store:
         self.owner = owner
         self.plan = plan
         self.path = self.root / "archive.sqlite"
+        self.media = self.root / "media"
+        self.vault = self.root.parent / f"verified-{owner}"
+        self.managed = False
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.tx() as db:
             db.executescript(SCHEMA)
@@ -77,11 +95,30 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             yield db
             db.commit()
+            if self.managed:
+                self.collect(db)
         except BaseException:
             db.rollback()
             raise
         finally:
             db.close()
+
+    def asset_path(self, name):
+        if not re.fullmatch(r"[a-f0-9]{32}\.[a-z0-9]+", name):
+            raise PermissionError
+        path = self.media / name
+        if path.is_symlink() or path.resolve().parent != self.root.resolve() / "media":
+            raise PermissionError
+        return path
+
+    def collect(self, db):
+        # Удаление разрешено лишь после фиксации снятия ссылки в SQLite.
+        for (name,) in db.execute("SELECT name FROM garbage").fetchall():
+            try:
+                self.asset_path(name).unlink(missing_ok=True)
+                db.execute("DELETE FROM garbage WHERE name=?", (name,))
+            except (OSError, sqlite3.Error):
+                continue
 
     def choose(self, cid, add=True, since=None):
         with self.tx() as db:
@@ -108,7 +145,15 @@ class Store:
     def quota(self, db):
         p = db.execute("SELECT * FROM profile").fetchone()
         extra = db.execute("SELECT coalesce(sum(bytes),0) FROM grants").fetchone()[0]
-        return dict(p) | {"limit": self.plan.base + extra}
+        media = db.execute("SELECT coalesce(sum(size),0) FROM assets").fetchone()[0]
+        pending = db.execute("SELECT count(*) FROM pending_media").fetchone()[0]
+        return dict(p) | {
+            "limit": self.plan.base + extra,
+            "message_bytes": p["used"],
+            "media_bytes": media,
+            "used": p["used"] + media,
+            "pending_media": pending,
+        }
 
     def history_job(self, job=None):
         path = self.root / "retry.json"
@@ -132,9 +177,31 @@ class Store:
                 return
             return data
 
-    def disk(self):
+    def disk(self, session=None):
+        def total(paths):
+            n = 0
+            seen = set()
+            for path in paths:
+                try:
+                    if not path.is_symlink() and path.is_file():
+                        stat = path.stat()
+                        if stat.st_ino and stat.st_ino in seen:
+                            continue
+                        seen.add(stat.st_ino)
+                        n += stat.st_size
+                except FileNotFoundError:
+                    continue
+            return n
+
         return {
             "db_bytes": self.path.stat().st_size,
+            "media_bytes": total(self.media.glob("*")),
+            "zip_bytes": total(self.vault.glob("*.zip")),
+            "temporary_bytes": (total(session.rglob("*")) if session else 0)
+            + total(self.root.glob("spydor-*-*/**/*"))
+            + total(self.vault.glob("*.part"))
+            + total(self.root.glob("cache/**/*"))
+            + total(self.root.glob("archive.sqlite-*")),
             "free_bytes": shutil.disk_usage(self.root).free,
             "reserved_bytes": self.plan.reserve + self.plan.shared_margin,
         }
@@ -185,7 +252,17 @@ class Store:
             raw = update.get("message", {})
             cid = raw.get("chat_id", update.get("chat_id"))
             selected = db.execute("SELECT since FROM watch WHERE chat=?", (cid,)).fetchone()
-            if not selected:
+            if not selected and not (
+                self.managed
+                and kind
+                in (
+                    "updateChatHasProtectedContent",
+                    "updateChatMessageAutoDeleteTime",
+                    "updateDeleteMessages",
+                    "updateMessageEphemeralContent",
+                )
+                and db.execute("SELECT 1 FROM heads WHERE chat=?", (cid,)).fetchone()
+            ):
                 return
             if (kind == "updateChatHasProtectedContent" and update["has_protected_content"]) or (
                 kind == "updateChatMessageAutoDeleteTime" and update["message_auto_delete_time"]
@@ -195,6 +272,13 @@ class Store:
             if kind == "updateDeleteMessages":
                 if not update["from_cache"]:
                     for mid in update["message_ids"]:
+                        if (
+                            self.managed
+                            and not db.execute(
+                                "SELECT 1 FROM heads WHERE chat=? AND mid=?", (cid, mid)
+                            ).fetchone()
+                        ):
+                            continue
                         self.hide(db, cid, mid, "deleted" if update["is_permanent"] else "lost")
                 return
             mid = raw.get("id", update.get("message_id"))
@@ -216,11 +300,10 @@ class Store:
                     if old:
                         self.hide(db, cid, mid, "restricted")
                     return
-                if msg.sent < selected[0] and not old:
+                if msg.sent < selected[0]:
                     return
                 if (
-                    history
-                    and not old
+                    not old
                     and db.execute(
                         "SELECT 1 FROM exported_through WHERE chat=? AND mid>=?", (cid, mid)
                     ).fetchone()
@@ -278,7 +361,9 @@ class Store:
                 changed = replace(
                     old, text=text, kind=data["@type"], edited=0, details=extra or None
                 )
-                if changed != replace(old, edited=0):
+                if changed != replace(old, edited=0) or (
+                    self.managed and changed.kind != "messageText"
+                ):
                     return self.record(db, cid, mid, "content", changed, None)
 
     def record(self, db, cid, mid, kind, msg, remote):
@@ -301,6 +386,14 @@ class Store:
                 edited=max(heads.edited,excluded.edited)""",
                 (cid, mid, cursor.lastrowid, msg.edited),
             )
+            if self.managed and kind != "reactions":
+                db.execute("DELETE FROM assets WHERE chat=? AND mid=?", (cid, mid))
+                if msg.kind != "messageText":
+                    db.execute(
+                        "INSERT OR REPLACE INTO pending_media(chat,mid) VALUES(?,?)", (cid, mid)
+                    )
+                else:
+                    db.execute("DELETE FROM pending_media WHERE chat=? AND mid=?", (cid, mid))
         else:
             db.execute("UPDATE heads SET edited=? WHERE chat=? AND mid=?", (remote, cid, mid))
         db.execute("UPDATE profile SET used=used+?,generation=generation+1", (weight,))

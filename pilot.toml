@@ -1,9 +1,9 @@
 # Параметры для локальных испытаний. Денежных операций нет.
 [plan]
-version = "spydor-2-pilot"
-base_gb = "0.50"
-extra_gb = "0.05"
-extra_stars = 10  # только тестовая цена, 0 выключает предложение пакета
+version = "spydor-2-beta-1gb"
+base_gb = "1.00"
+extra_gb = "0.50"
+extra_stars = 40  # только тестовая цена, 0 выключает предложение пакета
 warning_percent = [75, 90, 100]
 auto_export = false
 auto_percent = 90

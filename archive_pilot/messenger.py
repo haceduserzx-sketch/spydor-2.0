@@ -169,13 +169,16 @@ class Messenger:
                 type(i) is not int or i not in self.visible for i in ids
             ):
                 raise PermissionError
+            single = p["format"] == "media" and len(ids) == 1
+            destination = self.dest if single else getattr(self, "vault", self.dest)
             result = await one_off(
-                self.api, self.store, self.dest, cid, ids=ids, mode=p["format"], retryable=False
+                self.api, self.store, destination, cid, ids=ids, mode=p["format"], retryable=False
             )
-            path = self.dest.path(result["name"])
+            path = destination.path(result["name"])
             if p["format"] == "media":
                 if not result["media_bytes"]:
-                    path.unlink()
+                    if destination is self.dest:
+                        path.unlink()
                     raise ValueError("Нет файлов")
                 if len(ids) == 1:
                     path = original(path, self.store.plan)

@@ -20,12 +20,17 @@ class Delivery:
         self.owner = owner
         self.folder = Path(folder).resolve()
         self.tickets = {}
+        self.vault = None
         self.access = secrets.token_urlsafe(32)
         self.origin = None
 
     def issue(self, owner, path, ttl=600):
         path = Path(path)
-        if owner != self.owner or path.is_symlink() or path.resolve().parent != self.folder:
+        if (
+            owner != self.owner
+            or path.is_symlink()
+            or path.resolve().parent not in (self.folder, self.vault)
+        ):
             raise PermissionError("Источник не принадлежит текущей выдаче")
         if not re.fullmatch(r"[a-zA-Z0-9_-]+\.[a-zA-Z0-9]+", path.name) or not path.is_file():
             raise ValueError("Недопустимое имя выдачи")
