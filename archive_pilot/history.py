@@ -1,0 +1,77 @@
+"""Страницы TDLib. В постоянный архив допускается лишь явно разрешённое содержимое."""
+from dataclasses import dataclass
+import time
+
+
+@dataclass(frozen=True)
+class Message:
+    chat: int
+    mid: int
+    sent: int
+    edited: int
+    sender: int
+    outgoing: bool
+    kind: str
+    text: str
+
+
+def allowed_chat(chat):
+    return (chat.get("type", {}).get("@type") == "chatTypePrivate"
+            and chat.get("has_protected_content") is False
+            and chat.get("message_auto_delete_time") == 0)
+
+
+async def check_chat(client, cid):
+    chat = await client.call("getChat", chat_id=cid)
+    if chat["id"] != cid or not allowed_chat(chat):
+        raise PermissionError("Нужен доступный личный диалог без защиты и автоудаления")
+    return chat
+
+
+def normalize(raw):
+    if (raw.get("can_be_saved") is not True or raw.get("auto_delete_in") != 0
+            or raw.get("self_destruct_type") or raw.get("self_destruct_in", 0)
+            or raw.get("ephemeral_content") or raw.get("restriction_info")
+            or raw.get("sending_state") or raw.get("scheduling_state")):
+        return None
+    sender = raw.get("sender_id", {})
+    if sender.get("@type") != "messageSenderUser":
+        return None
+    content = raw["content"]
+    t = content["@type"]
+    if t == "messageText":
+        text = content["text"]["text"]
+    elif t in {"messagePhoto", "messageVideo", "messageAudio", "messageVoiceNote",
+               "messageDocument", "messageAnimation", "messageVideoNote", "messageSticker"}:
+        text = content.get("caption", {}).get("text", "")
+    else:
+        return None
+    return Message(raw["chat_id"], raw["id"], raw["date"], raw.get("edit_date", 0),
+                   sender["user_id"], raw["is_outgoing"], t, text)
+
+
+async def pages(client, cid, start=0, end=None, max_pages=500):
+    """Границы UTC [start, end). Одна включительная позиция повторяется на соседних страницах."""
+    await check_chat(client, cid)
+    upper = end if end is not None else int(time.time()) + 1
+    anchor = 0
+    for _ in range(max_pages):
+        page = await client.call("getChatHistory", chat_id=cid, from_message_id=anchor,
+                                 offset=0, limit=100, only_local=False)
+        rows = page["messages"]
+        if not rows:
+            return
+        if any(m["chat_id"] != cid for m in rows):
+            raise PermissionError("История содержит другой диалог")
+        fresh = {m["id"]: m for m in rows if not anchor or m["id"] < anchor}
+        if not fresh:
+            # TDLib может вернуть только самый старый якорь. Результат не доказывает полноту.
+            yield [], "boundary"
+            return
+        anchor = min(fresh)
+        items = sorted(fresh.values(), key=lambda m: m["id"], reverse=True)
+        selected = [m for m in items if start <= m["date"] < upper]
+        yield selected, "page"
+        if min(m["date"] for m in items) < start:
+            return
+    raise RuntimeError("Достигнут лимит прохода. Сузьте период")
