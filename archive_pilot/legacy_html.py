@@ -233,7 +233,7 @@ def build_html_export(
                 f'<div id="date_{date_slug}" class="date-sep"><span>{date_formatted}</span></div>'
             )
 
-        is_owner = (m.sender_id == owner_id) if m.sender_id else False
+        is_owner = getattr(m, "outgoing", bool(m.sender_id and m.sender_id == owner_id))
         row_cls = "out" if is_owner else "in"
         row_date_cls = f"date-{date_slug}"
         deleted_cls = " deleted" if m.is_deleted else ""
@@ -404,7 +404,7 @@ def build_html_export(
             mtype_category = "file"
             media_html = (
                 f'<div class="media-badge">📎 {html.escape(str(m.media_type).upper())}'
-                f" — файл не удалось встроить</div>"
+                f" — {html.escape(getattr(m, 'attachment_status', 'вложение не включено'))}</div>"
             )
 
         current_text, past_edits = _current_and_past_edits(m)
@@ -896,7 +896,7 @@ body:has(#themeToggle:checked) .edits {{ background: rgba(255,255,255,.06); }}
 {body}
     <div id="chat-end"></div>
 </main>
-<p class="footer-hint">Офлайн-архив · вложения в пилоте не скачиваются</p>
+<p class="footer-hint">Spydor · Офлайн-архив</p>
 <nav class="jump-controls" aria-label="Навигация"><a href="#chat-start" title="В начало">↑</a><a href="#chat-end" title="В конец">↓</a></nav>
 
 <div class="lightbox" id="lightbox">

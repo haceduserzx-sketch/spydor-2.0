@@ -10,10 +10,11 @@ from hashlib import sha256
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from uuid import uuid4
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 from .history import check_chat, normalize, pages
 from .legacy_html import build_html_export
+from .media import permitted, stage
 from .storage import Destination, fingerprint
 from .store import encode
 
@@ -37,19 +38,24 @@ def view(row):
         sender_info=str(m["sender"]),
         content=m["text"],
         created_at=datetime.fromtimestamp(m["sent"], timezone.utc),
-        local_path=None,
+        outgoing=m["outgoing"],
+        local_path=m.get("asset"),
+        attachment_status="файл недоступен" if m.get("failure") else "вложение не выбрано",
         media_type="text"
         if m["kind"] == "messageText"
-        else m["kind"].removeprefix("message").lower(),
+        else {"messageVoiceNote": "voice", "messageVideoNote": "video_note"}.get(
+            m["kind"], m["kind"].removeprefix("message").lower()
+        ),
         is_deleted=False,
     )
 
 
-def pack(destination: Destination, store, rows, meta, estimate, events=None):
+def pack(destination: Destination, store, rows, meta, estimate, events=None, staged=None):
     name = meta["type"] + "-" + uuid4().hex + ".zip"
     files = {}
     total = 0
     links = []
+    mode = meta.get("format", "html")
     with destination.writing(name, estimate) as stream:
         with ZipFile(stream, "w", compression=ZIP_DEFLATED, compresslevel=2) as archive:
 
@@ -76,7 +82,8 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None):
                     return
                 path = f"part-{len(links) + 1:05d}.html"
                 title = f"Чат {current} · UTC · часть {len(links) + 1}"
-                html = build_html_export(title, batch, store.owner)
+                embed = {m.local_path: m.local_path for m in batch if m.local_path}
+                html = build_html_export(title, batch, store.owner, embed_map=embed)
                 put(path, html.encode())
                 links.append(f'<li><a href="{path}">{title} ({len(batch)})</a></li>')
                 batch.clear()
@@ -85,15 +92,30 @@ def pack(destination: Destination, store, rows, meta, estimate, events=None):
                 if current != chat or len(batch) >= store.plan.part:
                     flush()
                 current = chat
-                batch.append(view((body,)))
+                entry = view((body,))
+                if entry.local_path:
+                    asset = entry.local_path
+                    source = staged / asset
+                    digest = sha256()
+                    info = ZipInfo(asset)
+                    info.compress_type = ZIP_STORED
+                    with source.open("rb") as inp, archive.open(info, "w", force_zip64=True) as out:
+                        while block := inp.read(256 * 1024):
+                            digest.update(block)
+                            out.write(block)
+                    files[asset] = digest.hexdigest()
+                if mode != "media":
+                    batch.append(entry)
                 total += 1
             flush()
             put(
                 "index.html",
                 (
                     '<!doctype html><meta charset="utf-8"><title>Архив</title>'
-                    f"<h1>Архив · {total} сообщений</h1><p>Текст и подписи. "
-                    "Вложения не скачивались.</p><ol>" + "".join(links) + "</ol>"
+                    f"<h1>Spydor · {total} сообщений</h1><p>Оригиналы во вложенной папке media, если выбраны и доступны. "
+                    f"Недоступные файлы: {len(meta.get('missing', {}))}.</p><ol>"
+                    + "".join(links)
+                    + "</ol>"
                 ).encode(),
             )
             meta.update(owner=store.owner, messages=total, files=files)
@@ -206,7 +228,17 @@ def check_snapshot(store, destination, name, *, confirm=None):
     return result
 
 
-async def one_off(client, store, destination, cid, start=0, end=None):
+async def one_off(
+    client, store, destination, cid, start=0, end=None, *, ids=None, mode="html", linked=False
+):
+    if mode not in ("html", "media", "both"):
+        raise ValueError("Выберите html, media или both")
+    if ids is not None:
+        if not ids or len(ids) > 100 or any(type(x) is not int or not 0 < x < 2**53 for x in ids):
+            raise ValueError("Выберите от 1 до 100 ID сообщений")
+        ids = sorted(set(ids))
+    if linked and (not ids or len(ids) != 1):
+        raise ValueError("Ссылка разрешает одно сообщение")
     previous = client.handler
 
     async def guard(update):
@@ -219,58 +251,106 @@ async def one_off(client, store, destination, cid, start=0, end=None):
             (kind == "updateChatHasProtectedContent" and update["has_protected_content"])
             or (kind == "updateChatMessageAutoDeleteTime" and update["message_auto_delete_time"])
             or (kind == "updateDeleteMessages" and not update["from_cache"])
+            or (kind == "updateMessageContent" and update["new_content"].get("is_secret"))
         ):
             raise PermissionError("Условия выдачи изменились. Повторите выгрузку")
 
     client.handler = guard
     try:
-        return await _stage_history(client, store, destination, cid, start, end)
+        return await _stage_history(client, store, destination, cid, start, end, ids, mode, linked)
     finally:
         client.handler = previous
 
 
-async def _stage_history(client, store, destination, cid, start, end):
+async def selected(client, store, cid, start, end, ids):
+    if ids is None:
+        async for part in pages(client, cid, start, end, store.plan.max_pages):
+            yield part
+    else:
+        for mid in ids:
+            raw = await client.call("getMessage", chat_id=cid, message_id=mid)
+            if raw["id"] != mid or raw["chat_id"] != cid:
+                raise PermissionError("Получено другое сообщение")
+            if start <= raw["date"] < end:
+                yield [raw], "page"
+
+
+async def _stage_history(client, store, destination, cid, start, end, ids, mode, linked):
     created = int(time.time())
     if end is None:
         end = created + 1
-    await check_chat(client, cid)
+    await check_chat(client, cid, linked=linked)
     await asyncio.to_thread(
-        store.history_job, dict(chat=cid, start=start, upper=end, state="pending", created=created)
+        store.history_job,
+        dict(
+            chat=cid,
+            start=start,
+            upper=end,
+            state="pending",
+            created=created,
+            ids=ids,
+            mode=mode,
+            linked=linked,
+        ),
     )
     with TemporaryDirectory(dir=store.root) as tmp:
+        from pathlib import Path
+
+        base = Path(tmp)
+        folder = base / "media"
+        folder.mkdir()
+        missing = {}
+        media_size = 0
         db = sqlite3.connect(tmp + "/staging.sqlite", check_same_thread=False)
         try:
             db.execute("CREATE TABLE rows(mid INTEGER PRIMARY KEY,body BLOB)")
             skipped = size = count = 0
             boundary = False
-            async for pack_rows, note in pages(client, cid, start, end, store.plan.max_pages):
+            async for pack_rows, note in selected(client, store, cid, start, end, ids):
                 boundary |= note == "boundary"
                 items = []
                 for raw in pack_rows:
-                    message = normalize(raw)
-                    if not message:
+                    message = normalize(raw, linked=linked)
+                    if not message or (
+                        (ids or mode != "html") and not await permitted(client, raw, linked=linked)
+                    ):
                         skipped += 1
                         continue
-                    body = encode(asdict(message))
+                    data = asdict(message)
+                    if mode != "html" and message.kind != "messageText":
+                        file, failure = await stage(client, store, raw, folder)
+                        if file:
+                            if not await permitted(client, raw, linked=linked):
+                                raise PermissionError("Доступ к вложению отозван")
+                            media_size += file.stat().st_size
+                            data["asset"] = "media/" + file.name
+                        else:
+                            missing[str(message.mid)] = failure
+                            data["failure"] = failure
+                    body = encode(data)
                     size += len(body)
                     count += 1
                     items.append((message.mid, body))
                 store.plan.space(store.root, size + 65536)
                 await asyncio.to_thread(db.executemany, "INSERT INTO rows VALUES(?,?)", items)
-            await check_chat(client, cid)
+            await check_chat(client, cid, linked=linked)
+            if ids and not count:
+                raise PermissionError("Нет доступных сообщений из выбранных")
             meta = dict(
                 type="history",
                 chat=cid,
                 start=start,
                 end=end,
                 skipped=skipped,
+                format=mode,
+                missing=missing,
                 unconfirmed_boundary=boundary,
             )
 
             def render():
                 rows = db.execute("SELECT body,? FROM rows ORDER BY mid", (cid,))
                 estimate = size * 4 + (count // store.plan.part + 1) * 1_500_000
-                return pack(destination, store, rows, meta, estimate)[0]
+                return pack(destination, store, rows, meta, estimate + media_size, staged=base)[0]
 
             worker = asyncio.create_task(asyncio.to_thread(render))
             try:
@@ -280,6 +360,13 @@ async def _stage_history(client, store, destination, cid, start, end):
                 await worker
                 raise
             await asyncio.to_thread(store.history_job, False)
-            return {"name": name, "count": count, "skipped": skipped, "boundary": boundary}
+            return {
+                "name": name,
+                "count": count,
+                "skipped": skipped,
+                "boundary": boundary,
+                "missing": missing,
+                "media_bytes": media_size,
+            }
         finally:
             db.close()

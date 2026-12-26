@@ -16,6 +16,7 @@ from .export import check_snapshot, one_off, snapshot
 from .history import check_chat, normalize, pages
 from .issued import periods
 from .local import profile, single_instance
+from .media import resolve_link
 from .monitor import watch
 from .storage import Directory
 from .store import Store
@@ -52,6 +53,11 @@ def cli():
         if action in ("history", "export"):
             cmd.add_argument("--start", help="Первая дата YYYY-MM-DD UTC")
             cmd.add_argument("--end", help="Последняя дата YYYY-MM-DD UTC")
+        if action == "export":
+            source = cmd.add_mutually_exclusive_group()
+            source.add_argument("--ids", type=int, nargs="+", help="ID сообщений TDLib")
+            source.add_argument("--link", help="Ссылка https://t.me/ на одно сообщение")
+            cmd.add_argument("--format", choices=("html", "both", "media"), default="html")
     for action in ("verify", "clean"):
         cmd = sub.add_parser(action)
         cmd.add_argument("name")
@@ -111,10 +117,31 @@ async def telegram(args, store, dest):
             job = store.history_job()
             if not job or job["state"] != "pending":
                 raise ValueError("Нет незавершённой выгрузки")
-            return await one_off(api, store, dest, job["chat"], job["start"], job["upper"])
+            return await one_off(
+                api,
+                store,
+                dest,
+                job["chat"],
+                job["start"],
+                job["upper"],
+                ids=job.get("ids"),
+                mode=job.get("mode", "html"),
+                linked=job.get("linked", False),
+            )
         start, end = dates(args)
         if a == "export":
-            return await one_off(api, store, dest, args.chat, start, end)
+            ids = [await resolve_link(api, args.chat, args.link)] if args.link else args.ids
+            return await one_off(
+                api,
+                store,
+                dest,
+                args.chat,
+                start,
+                end,
+                ids=ids,
+                mode=args.format,
+                linked=bool(args.link),
+            )
         async for group, note in pages(api, args.chat, start, end, store.plan.max_pages):
             for raw in group:
                 m = normalize(raw)

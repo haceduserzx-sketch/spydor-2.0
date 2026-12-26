@@ -131,7 +131,7 @@ class Client:
         self.pending = str(self.number)
         try:
             self.wire.send({"@type": method, "@extra": self.pending, **values})
-            deadline = time.monotonic() + 45
+            deadline = time.monotonic() + (1800 if method == "downloadFile" else 45)
             while time.monotonic() < deadline:
                 result = await self.poll()
                 if result and result.get("@extra") == self.pending:

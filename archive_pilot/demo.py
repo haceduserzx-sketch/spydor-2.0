@@ -30,6 +30,13 @@ class Fixture:
         ]
 
     async def call(self, method, **params):
+        if method == "getMessage":
+            for m in self.data[0]:
+                if m["id"] == params["message_id"] and params["chat_id"] == self.cid:
+                    return m
+            raise ValueError("Нет такого тестового сообщения")
+        if method == "getMessageProperties":
+            return {"can_be_saved": True, "can_be_forwarded": True}
         if method == "getChat":
             return {
                 "id": self.cid,

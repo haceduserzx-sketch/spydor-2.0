@@ -30,7 +30,7 @@ def allowed_chat(chat):
     )
 
 
-async def check_chat(client, cid):
+async def check_chat(client, cid, *, linked=False):
     try:
         chat = await client.call("getChat", chat_id=cid)
     except TelegramError as error:
@@ -47,12 +47,20 @@ async def check_chat(client, cid):
         chat.get("has_protected_content") or chat.get("message_auto_delete_time")
     ):
         raise ProtectedChat("Диалог защищён или настроено автоудаление")
+    if (
+        linked
+        and chat["id"] == cid
+        and chat.get("has_protected_content") is False
+        and chat.get("message_auto_delete_time") == 0
+        and chat.get("type", {}).get("@type") in ("chatTypeBasicGroup", "chatTypeSupergroup")
+    ):
+        return chat
     if chat["id"] != cid or not allowed_chat(chat):
         raise PermissionError("Нужен доступный личный диалог без защиты и автоудаления")
     return chat
 
 
-def normalize(raw):
+def normalize(raw, *, linked=False):
     if (
         raw.get("can_be_saved") is not True
         or raw.get("auto_delete_in") != 0
@@ -67,7 +75,15 @@ def normalize(raw):
     ):
         return None
     sender = raw.get("sender_id", {})
-    if sender.get("@type") != "messageSenderUser":
+    if sender.get("@type") == "messageSenderUser":
+        sender_id = sender["user_id"]
+    elif (
+        linked
+        and sender.get("@type") == "messageSenderChat"
+        and sender.get("chat_id") == raw["chat_id"]
+    ):
+        sender_id = sender["chat_id"]
+    else:
         return None
     content = raw["content"]
     t = content["@type"]
@@ -91,7 +107,7 @@ def normalize(raw):
         raw["id"],
         raw["date"],
         raw.get("edit_date", 0),
-        sender["user_id"],
+        sender_id,
         raw["is_outgoing"],
         t,
         text,
