@@ -12,6 +12,21 @@ def label(day):
     return (EPOCH + timedelta(days=day)).isoformat()
 
 
+def reissue(store, destination, name):
+    """Разрешён только уже очищенный снимок того же владельца."""
+    with store.tx() as db:
+        receipt = db.execute(
+            "SELECT digest,size FROM receipts WHERE name=? AND EXISTS (SELECT 1 FROM issued WHERE name=receipts.name)",
+            (name,),
+        ).fetchone()
+    if not receipt:
+        raise PermissionError("Нет выданного архива этого владельца")
+    manifest = verify(destination, name, (receipt["digest"], receipt["size"]))
+    if manifest.get("owner") != store.owner or manifest.get("type") != "snapshot":
+        raise PermissionError("Неверный владелец копии")
+    return destination.path(name)
+
+
 def periods(store, destination, chat, start, end):
     if start < 0 or end <= start or start % DAY or end % DAY:
         raise ValueError("Ожидается диапазон целых дней UTC")

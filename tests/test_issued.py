@@ -6,7 +6,7 @@ from pathlib import Path
 from archive_pilot.config import Plan
 from archive_pilot.demo import sample
 from archive_pilot.export import check_snapshot, snapshot
-from archive_pilot.issued import DAY, periods
+from archive_pilot.issued import DAY, periods, reissue
 from archive_pilot.storage import Directory
 from archive_pilot.store import Store
 
@@ -30,6 +30,8 @@ class Issued(unittest.TestCase):
     def test_clean_ranges_and_owners(self):
         name = snapshot(self.s, self.out)
         sha = check_snapshot(self.s, self.out, name)["sha256"]
+        with self.assertRaises(PermissionError):
+            reissue(self.s, self.out, name)
         with self.assertRaises(ValueError):
             check_snapshot(self.other, self.out, name, confirm=sha)
         result = check_snapshot(self.s, self.out, name, confirm=sha)
@@ -41,7 +43,12 @@ class Issued(unittest.TestCase):
         self.assertEqual(found["coverage"], "partial")
         self.assertEqual(found["without_receipt"], [["1970-01-05", "1970-01-05"]])
         self.assertTrue(found["copies"][name]["available"])
+        with self.assertRaises(PermissionError):
+            reissue(self.other, self.out, name)
+        self.assertEqual(reissue(self.s, self.out, name), self.out.path(name))
         self.out.path(name).unlink()
+        with self.assertRaises(FileNotFoundError):
+            reissue(self.s, self.out, name)
         found = periods(self.s, self.out, 25, 3 * DAY, 4 * DAY)
         self.assertEqual(found["coverage"], "full")
         self.assertFalse(found["copies"][name]["available"])

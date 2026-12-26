@@ -229,7 +229,17 @@ def check_snapshot(store, destination, name, *, confirm=None):
 
 
 async def one_off(
-    client, store, destination, cid, start=0, end=None, *, ids=None, mode="html", linked=False
+    client,
+    store,
+    destination,
+    cid,
+    start=0,
+    end=None,
+    *,
+    ids=None,
+    mode="html",
+    linked=False,
+    retryable=True,
 ):
     if mode not in ("html", "media", "both"):
         raise ValueError("Выберите html, media или both")
@@ -257,7 +267,9 @@ async def one_off(
 
     client.handler = guard
     try:
-        return await _stage_history(client, store, destination, cid, start, end, ids, mode, linked)
+        return await _stage_history(
+            client, store, destination, cid, start, end, ids, mode, linked, retryable
+        )
     finally:
         client.handler = previous
 
@@ -275,25 +287,26 @@ async def selected(client, store, cid, start, end, ids):
                 yield [raw], "page"
 
 
-async def _stage_history(client, store, destination, cid, start, end, ids, mode, linked):
+async def _stage_history(client, store, destination, cid, start, end, ids, mode, linked, retryable):
     created = int(time.time())
     if end is None:
         end = created + 1
     await check_chat(client, cid, linked=linked)
-    await asyncio.to_thread(
-        store.history_job,
-        dict(
-            chat=cid,
-            start=start,
-            upper=end,
-            state="pending",
-            created=created,
-            ids=ids,
-            mode=mode,
-            linked=linked,
-        ),
-    )
-    with TemporaryDirectory(dir=store.root) as tmp:
+    if retryable:
+        await asyncio.to_thread(
+            store.history_job,
+            dict(
+                chat=cid,
+                start=start,
+                upper=end,
+                state="pending",
+                created=created,
+                ids=ids,
+                mode=mode,
+                linked=linked,
+            ),
+        )
+    with TemporaryDirectory(dir=store.root, prefix="spydor-stage-") as tmp:
         from pathlib import Path
 
         base = Path(tmp)
@@ -359,7 +372,8 @@ async def _stage_history(client, store, destination, cid, start, end, ids, mode,
                 # Дождаться освобождения staging.sqlite перед закрытием и очисткой.
                 await worker
                 raise
-            await asyncio.to_thread(store.history_job, False)
+            if retryable:
+                await asyncio.to_thread(store.history_job, False)
             return {
                 "name": name,
                 "count": count,

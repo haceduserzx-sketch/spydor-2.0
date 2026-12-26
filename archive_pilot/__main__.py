@@ -11,13 +11,14 @@ from pathlib import Path
 from zipfile import BadZipFile
 
 from .config import Plan
-from .demo import demo
+from .demo import Fixture, demo
 from .export import check_snapshot, one_off, snapshot
 from .history import check_chat, normalize, pages
 from .issued import periods
 from .local import profile, single_instance
 from .media import resolve_link
 from .monitor import watch
+from .picker import launch
 from .storage import Directory
 from .store import Store
 from .td import Client, Native, parameters
@@ -43,6 +44,16 @@ def cli():
     }.items():
         sub.add_parser(action, help=help_text)
     sub.add_parser("grant-demo", help="Добавить тестовый пакет").add_argument("receipt")
+    for action in ("picker", "reissue"):
+        cmd = sub.add_parser(action, help="Локальная временная HTTPS-выдача")
+        cmd.add_argument("--cert", type=Path, required=True)
+        cmd.add_argument("--key", type=Path, required=True)
+        cmd.add_argument("--seconds", type=int, default=600)
+        if action == "picker":
+            cmd.add_argument("chat", type=int)
+            cmd.add_argument("--ids", type=int, nargs="+", required=True)
+        else:
+            cmd.add_argument("name")
     lookup = sub.add_parser("archives", help="Найти выданные ранее снимки по дням UTC")
     lookup.add_argument("chat", type=int)
     lookup.add_argument("--start", required=True)
@@ -90,6 +101,9 @@ async def telegram(args, store, dest):
         a = args.action
         if a == "login":
             return {"connected": store.owner}
+        if a == "picker":
+            await check_chat(api, args.chat)
+            return await launch(args, store, dest, api)
         if a == "logout":
             await api.close(logout=True)
             return {"logged_out": True}
@@ -174,6 +188,12 @@ async def run(args):
         action = args.action
         if action == "demo":
             return await demo(db, dest)
+        if action == "reissue":
+            return await launch(args, db, dest)
+        if action == "picker" and not args.owner:
+            if args.chat != 106 or not set(args.ids) <= {1, 2}:
+                raise ValueError("В демо доступны только 106 --ids 1 2")
+            return await launch(args, db, dest, Fixture(106))
         if action == "grant-demo":
             db.test_grant(args.receipt)
             return db.status()
