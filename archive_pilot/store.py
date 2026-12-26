@@ -1,6 +1,8 @@
 """Один локальный архив на подтверждённого владельца, отдельная транзакция на действие."""
 
 import json
+import os
+import shutil
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -36,9 +38,9 @@ CREATE TABLE IF NOT EXISTS receipts(
  name TEXT PRIMARY KEY, generation INTEGER, digest TEXT, size INTEGER, automatic INTEGER);
 CREATE TABLE IF NOT EXISTS exported_through(chat INTEGER PRIMARY KEY, mid INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS alert_cycle(id INTEGER PRIMARY KEY CHECK(id=1));
-CREATE TABLE IF NOT EXISTS history_job(
- id INTEGER PRIMARY KEY CHECK(id=1), chat INTEGER, start INTEGER, upper INTEGER,
- state TEXT, name TEXT, created INTEGER);
+CREATE TABLE IF NOT EXISTS issued(
+ name TEXT REFERENCES receipts(name), chat INTEGER, day INTEGER, amount INTEGER,
+ PRIMARY KEY(chat,day,name));
 """
 
 
@@ -56,6 +58,12 @@ class Store:
             if row and row[0] != owner:
                 raise PermissionError("Чужой архив")
             db.execute("INSERT OR IGNORE INTO profile(owner) VALUES(?)", (owner,))
+            # Перенос только незавершённого плана прежнего пилота.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='history_job'").fetchone():
+                pending = db.execute("SELECT * FROM history_job WHERE state='pending'").fetchone()
+                if pending:
+                    self.history_job(dict(pending))
+                db.execute("DROP TABLE history_job")
 
     @contextmanager
     def tx(self):
@@ -102,11 +110,40 @@ class Store:
         return dict(p) | {"limit": self.plan.base + extra}
 
     def history_job(self, job=None):
+        path = self.root / "retry.json"
+        if job is False:
+            path.unlink(missing_ok=True)
+            return
+        if job:
+            self.plan.space(self.root, 8192)
+            tmp = path.with_suffix(".pending")
+            with tmp.open("wb") as out:
+                out.write(encode(dict(job, owner=self.owner)))
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, path)
+        if path.is_file():
+            data = json.loads(path.read_bytes())
+            if data["owner"] != self.owner:
+                raise PermissionError("Чужое задание")
+            if time.time() - data["created"] >= 86400:
+                path.unlink(missing_ok=True)
+                return
+            return data
+
+    def disk(self):
+        return {
+            "db_bytes": self.path.stat().st_size,
+            "free_bytes": shutil.disk_usage(self.root).free,
+            "reserved_bytes": self.plan.reserve + self.plan.shared_margin,
+        }
+
+    def compact(self):
+        # VACUUM нельзя запускать в транзакции очистки.
+        self.plan.space(self.root, 2 * self.path.stat().st_size + 65536)
         with self.tx() as db:
-            if job:
-                db.execute("INSERT OR REPLACE INTO history_job VALUES(1,?,?,?,?,?,?)", job)
-            result = db.execute("SELECT * FROM history_job WHERE id=1").fetchone()
-            return dict(result) if result else None
+            db.commit()
+            db.execute("VACUUM")
 
     def status(self, notify=False):
         with self.tx() as db:
@@ -203,7 +240,7 @@ class Store:
                 return self.record(db, cid, mid, "edited", None, update["edit_date"])
             if kind == "updateMessageContent":
                 data = update["new_content"]
-                if data["@type"] not in {
+                if data.get("is_secret") or data["@type"] not in {
                     "messageText",
                     "messagePhoto",
                     "messageVideo",
@@ -229,7 +266,7 @@ class Store:
             db.execute("UPDATE profile SET blocked=1")
             db.execute("UPDATE watch SET gap='quota' WHERE chat=?", (cid,))
             return "full"
-        self.plan.space(self.root, weight)
+        self.plan.space(self.root, weight + 131072)
         cursor = db.execute(
             "INSERT INTO events(chat,mid,kind,received,remote,body,weight) VALUES(?,?,?,?,?,?,?)",
             (cid, mid, kind, time.time_ns(), remote, payload, weight),

@@ -14,6 +14,7 @@ from .config import Plan
 from .demo import demo
 from .export import check_snapshot, one_off, snapshot
 from .history import check_chat, normalize, pages
+from .issued import periods
 from .local import profile, single_instance
 from .monitor import watch
 from .storage import Directory
@@ -41,6 +42,10 @@ def cli():
     }.items():
         sub.add_parser(action, help=help_text)
     sub.add_parser("grant-demo", help="Добавить тестовый пакет").add_argument("receipt")
+    lookup = sub.add_parser("archives", help="Найти выданные ранее снимки по дням UTC")
+    lookup.add_argument("chat", type=int)
+    lookup.add_argument("--start", required=True)
+    lookup.add_argument("--end", required=True)
     for action in ("add", "remove", "history", "export"):
         cmd = sub.add_parser(action)
         cmd.add_argument("chat", type=int)
@@ -146,7 +151,13 @@ async def run(args):
             db.test_grant(args.receipt)
             return db.status()
         if action == "status":
-            return db.status() | {"last_export": db.history_job()}
+            return db.status() | {"last_export": db.history_job(), "disk": db.disk()}
+        if action == "archives":
+            return periods(db, dest, args.chat, *dates(args))
+        if action == "export" and args.start and args.end:
+            found = periods(db, dest, args.chat, *dates(args))
+            if found["copies"]:
+                output(found)
         if action == "remove":
             db.choose(args.chat, False)
             return db.status()

@@ -1,12 +1,14 @@
 # Параметры для локальных испытаний. Денежных операций нет.
 [plan]
-version = "test-1"
-base_gb = "0.10"
+version = "spydor-2-pilot"
+base_gb = "0.50"
 extra_gb = "0.05"
 extra_stars = 0  # цена ещё не установлена
 warning_percent = [75, 90, 100]
 auto_export = false
 auto_percent = 90
 reserve_gb = "3"
+# Дополнительный запас для текущих записей других процессов на общем томе.
+shared_margin_gb = "0.25"
 page_messages = 150
 max_history_pages = 500

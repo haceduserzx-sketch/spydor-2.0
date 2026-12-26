@@ -24,6 +24,7 @@ class Plan:
     reserve: int
     part: int
     max_pages: int
+    shared_margin: int = 0
 
     @classmethod
     def load(cls, path):
@@ -52,8 +53,9 @@ class Plan:
             gb(p["reserve_gb"]),
             p["page_messages"],
             p["max_history_pages"],
+            gb(p.get("shared_margin_gb", "0.25")),
         )
 
     def space(self, path, need=0):
-        if shutil.disk_usage(path).free < self.reserve + need:
+        if shutil.disk_usage(path).free < self.reserve + self.shared_margin + need:
             raise OSError("Исчерпан безопасный запас диска")

@@ -168,6 +168,15 @@ def check_snapshot(store, destination, name, *, confirm=None):
         if confirm is not None:
             if confirm != receipt["digest"]:
                 raise ValueError("Подтвердите точный SHA-256 выбранной копии")
+            before = store.disk()
+            store.plan.space(store.root, before["db_bytes"] + 65536)
+            db.execute(
+                """INSERT INTO issued(name,chat,day,amount)
+                SELECT ?,h.chat,CAST(json_extract(CAST(e.body AS TEXT),'$.sent') AS INTEGER)/86400,count(*)
+                FROM heads h JOIN events e ON e.seq=h.seq
+                WHERE h.status='visible' GROUP BY h.chat,3""",
+                (name,),
+            )
             db.execute("""INSERT INTO exported_through SELECT chat,max(mid) FROM heads
                 WHERE status='visible' GROUP BY chat
                 ON CONFLICT(chat) DO UPDATE SET mid=max(mid,excluded.mid)""")
@@ -175,12 +184,26 @@ def check_snapshot(store, destination, name, *, confirm=None):
             db.execute("DELETE FROM events")
             db.execute("DELETE FROM alert_cycle")
             db.execute("UPDATE profile SET generation=generation+1, used=0, blocked=0, warned=0")
-        return {
+        result = {
             "sha256": receipt["digest"],
             "events": manifest["events"],
             "messages": manifest["messages"],
             "cleaned": confirm is not None,
         }
+    if confirm is not None:
+        try:
+            store.compact()
+        except (OSError, sqlite3.Error) as exc:
+            result["compaction_error"] = str(exc)
+        after = store.disk()
+        result.update(
+            before=before,
+            after=after,
+            db_reclaimed=before["db_bytes"] - after["db_bytes"],
+            free_delta=after["free_bytes"] - before["free_bytes"],
+        )
+        result["space_released"] = result["db_reclaimed"] > 0 and result["free_delta"] > 0
+    return result
 
 
 async def one_off(client, store, destination, cid, start=0, end=None):
@@ -211,7 +234,9 @@ async def _stage_history(client, store, destination, cid, start, end):
     if end is None:
         end = created + 1
     await check_chat(client, cid)
-    await asyncio.to_thread(store.history_job, (cid, start, end, "pending", None, created))
+    await asyncio.to_thread(
+        store.history_job, dict(chat=cid, start=start, upper=end, state="pending", created=created)
+    )
     with TemporaryDirectory(dir=store.root) as tmp:
         db = sqlite3.connect(tmp + "/staging.sqlite", check_same_thread=False)
         try:
@@ -254,7 +279,7 @@ async def _stage_history(client, store, destination, cid, start, end):
                 # Дождаться освобождения staging.sqlite перед закрытием и очисткой.
                 await worker
                 raise
-            await asyncio.to_thread(store.history_job, (cid, start, end, "complete", name, created))
+            await asyncio.to_thread(store.history_job, False)
             return {"name": name, "count": count, "skipped": skipped, "boundary": boundary}
         finally:
             db.close()

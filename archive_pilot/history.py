@@ -60,6 +60,8 @@ def normalize(raw):
         or raw.get("self_destruct_in", 0)
         or raw.get("ephemeral_content")
         or raw.get("restriction_info")
+        or raw.get("content", {}).get("is_secret")
+        or raw.get("has_protected_content")
         or raw.get("sending_state")
         or raw.get("scheduling_state")
     ):

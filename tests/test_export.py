@@ -119,4 +119,4 @@ class Exports(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((job["chat"], job["upper"], job["state"]), (99, 500, "pending"))
         self.dest.plan = self.plan
         await one_off(History([[raw(chat=99)], []]), self.store, self.dest, 99, 0, job["upper"])
-        self.assertEqual(self.store.history_job()["state"], "complete")
+        self.assertIsNone(self.store.history_job())
