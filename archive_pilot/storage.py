@@ -13,6 +13,24 @@ class Destination(Protocol):
     def reading(self, name: str) -> ContextManager[BinaryIO]: ...
 
 
+class CheckedWriter:
+    """Учитываем конкурентное заполнение тома во время упаковки."""
+
+    def __init__(self, stream, plan, root):
+        self.stream, self.plan, self.root = stream, plan, root
+        self.remaining = 0
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def write(self, data):
+        if len(data) > self.remaining:
+            self.remaining = max(len(data), 1_048_576)
+            self.plan.space(self.root, self.remaining)
+        self.remaining -= len(data)
+        return self.stream.write(data)
+
+
 class Directory:
     def __init__(self, path, plan):
         self.root = Path(path).resolve()
@@ -36,7 +54,7 @@ class Directory:
             raise FileExistsError(name)
         with tmp.open("xb+") as stream:
             try:
-                yield stream
+                yield CheckedWriter(stream, self.plan, self.root)
                 stream.flush()
                 os.fsync(stream.fileno())
                 self.plan.space(self.root)
@@ -44,7 +62,10 @@ class Directory:
                 stream.close()
                 tmp.unlink(missing_ok=True)
                 raise
-        os.replace(tmp, path)
+        try:
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def reading(self, name):
         return self.path(name).open("rb")

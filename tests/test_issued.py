@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -7,6 +9,7 @@ from archive_pilot.config import Plan
 from archive_pilot.demo import sample
 from archive_pilot.export import check_snapshot, snapshot
 from archive_pilot.issued import DAY, periods, reissue
+from archive_pilot.local import recover_scratch, single_instance
 from archive_pilot.storage import Directory
 from archive_pilot.store import Store
 
@@ -60,6 +63,26 @@ class Issued(unittest.TestCase):
         with self.assertRaises(OSError):
             check_snapshot(self.s, self.out, name, confirm=sha)
         self.assertTrue(self.s.status()["used"])
+
+    def test_crash_recovery(self):
+        root = self.s.root
+        other = root / "spydor-stage-12345678"
+        other.mkdir()
+        code = """import os,sys
+from pathlib import Path
+from archive_pilot.local import scratch,single_instance
+root=Path(sys.argv[1])
+with single_instance(root), scratch(root,"stage") as tmp:
+    (Path(tmp)/"staging.sqlite").write_bytes(b"test")
+    os._exit(7)
+"""
+        self.assertEqual(subprocess.run([sys.executable, "-c", code, str(root)]).returncode, 7)
+        self.assertTrue(list(root.rglob("staging.sqlite")))
+        with single_instance(root):
+            recover_scratch(root)
+        self.assertFalse(list(root.rglob("staging.sqlite")))
+        self.assertTrue(other.exists())
+        self.assertGreater(self.s.status()["used"], 0)
 
     def test_plan_and_exact_limit(self):
         self.assertEqual(500000000, self.plan.base)

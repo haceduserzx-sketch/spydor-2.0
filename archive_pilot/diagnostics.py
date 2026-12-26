@@ -1,12 +1,12 @@
 """Локальная сверка. Результат содержит только типы, счётчики и признаки совпадения."""
 
 from html.parser import HTMLParser
-from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from .demo import Fixture
 from .export import one_off
 from .history import check_chat, normalize
+from .local import scratch
 from .media import permitted
 from .storage import Directory
 
@@ -109,7 +109,7 @@ async def diagnose(store, client=None, mid=None, consent=False):
         ):
             raise PermissionError("Допустимо только собственное тестовое сообщение без пересылки")
         source.append(raw)
-    with TemporaryDirectory(dir=store.root, prefix="spydor-diagnostic-") as folder:
+    with scratch(store.root, "diagnostic") as folder:
         dest = Directory(folder, store.plan)
         export = await one_off(client, store, dest, cid, ids=ids, retryable=False)
         with ZipFile(dest.path(export["name"])) as archive:

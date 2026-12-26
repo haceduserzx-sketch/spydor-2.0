@@ -64,7 +64,7 @@ class Download(unittest.TestCase):
 
     def request(self, url, method="GET", headers=None, body=None):
         u = urlsplit(url)
-        con = http.client.HTTPSConnection(u.hostname, u.port, context=self.context, timeout=30)
+        con = http.client.HTTPSConnection(u.hostname, u.port, context=self.context, timeout=120)
         con.request(method, u.path, headers=headers or {}, body=body)
         res = con.getresponse()
         self.addCleanup(con.close)
@@ -131,19 +131,37 @@ class Download(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("SPYDOR_LARGE") == "1", "Большой локальный прогон по запросу")
     def test_real_sizes(self):
+        class Large(Files):
+            async def call(self, method, **params):
+                if method == "downloadFile":
+                    path = self.cache / "1"
+                    with path.open("xb") as out:
+                        for _ in range(params["limit"] // 1_000_000):
+                            block = os.urandom(1_000_000)
+                            self.expected.update(block)
+                            out.write(block)
+                    return dict(id=1, local=dict(path=str(path), is_downloading_completed=True))
+                return await super().call(method, **params)
+
+        store = Store(self.path / "profile", 42, Plan.load("pilot.toml"))
+        api = Large(store.root)
         for mb in (60, 150, 500):
-            with self.subTest(mb=mb), serve(self.d, self.cert, self.key):
+            with self.subTest(mb=mb), picker(api, store, 106, [1], self.cert, self.key) as d:
                 size = mb * 10**6
-                self.assertGreater(shutil.disk_usage(self.folder).free, size + 3250000000)
-                file = self.folder / f"media-{mb}.bin"
-                expected = hashlib.sha256()
-                with file.open("wb") as out:
-                    for _ in range(mb):
-                        chunk = os.urandom(1_000_000)
-                        expected.update(chunk)
-                        out.write(chunk)
-                del chunk
-                url = self.d.issue(42, file)["url"]
+                self.assertGreater(shutil.disk_usage(self.folder).free, 2 * size + 3260000000)
+                api.messages[1]["content"]["video"]["video"]["size"] = size
+                expected = api.expected = hashlib.sha256()
+                tracemalloc.start()
+                start = time.monotonic()
+                r = self.request(
+                    d.origin + "/select",
+                    "POST",
+                    {"Authorization": "Bearer " + d.access},
+                    b'{"ids":[1],"format":"media"}',
+                )
+                self.assertEqual(r.status, 200)
+                url = json.load(r)["file"]["url"]
+                self.assertFalse(list(api.cache.iterdir()))
                 head = self.request(url, "HEAD")
                 self.assertEqual(int(head.getheader("Content-Length")), size)
                 self.assertEqual(
@@ -151,8 +169,6 @@ class Download(unittest.TestCase):
                 )
                 self.assertIn("attachment", head.getheader("Content-Disposition"))
                 digest = hashlib.sha256()
-                tracemalloc.start()
-                start = time.monotonic()
                 res = self.request(url)
                 self.assertEqual(res.status, 200)
                 received = 0
@@ -182,4 +198,5 @@ class Download(unittest.TestCase):
                 print(
                     f"{mb} MB, 2 resumes, SHA-256 OK, {time.monotonic() - start:.2f}s, peak Python {peak} bytes"
                 )
-                file.unlink()
+            self.assertFalse(d.folder.exists())
+            self.assertEqual(store.status()["used"], 0)

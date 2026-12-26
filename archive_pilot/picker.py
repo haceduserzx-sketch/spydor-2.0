@@ -3,12 +3,12 @@
 import asyncio
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from .download import Delivery, serve
 from .export import one_off
 from .issued import reissue
+from .local import scratch
 from .storage import Directory
 
 
@@ -39,7 +39,7 @@ def picker(client, store, cid, ids, cert, key):
     if not ids or len(ids) > 100 or any(type(i) is not int or not 0 < i < 2**53 for i in ids):
         raise ValueError("Укажите от 1 до 100 разрешённых ID")
     allowed = sorted(set(ids))
-    with TemporaryDirectory(dir=store.root, prefix="spydor-delivery-") as tmp:
+    with scratch(store.root, "delivery") as tmp:
         dest = Directory(tmp, store.plan)
         delivery = Delivery(store.owner, tmp)
 

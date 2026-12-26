@@ -50,7 +50,7 @@ class Plan:
             warnings,
             p["auto_export"],
             p["auto_percent"],
-            gb(p["reserve_gb"]),
+            max(3_000_000_000, gb(p["reserve_gb"])),
             p["page_messages"],
             p["max_history_pages"],
             gb(p.get("shared_margin_gb", "0.25")),

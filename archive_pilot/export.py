@@ -7,13 +7,13 @@ import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from hashlib import sha256
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 from .history import check_chat, normalize, pages
 from .legacy_html import build_html_export
+from .local import scratch
 from .media import permitted, stage
 from .storage import Destination, fingerprint
 from .store import encode
@@ -306,7 +306,8 @@ async def _stage_history(client, store, destination, cid, start, end, ids, mode,
                 linked=linked,
             ),
         )
-    with TemporaryDirectory(dir=store.root, prefix="spydor-stage-") as tmp:
+    store.plan.space(store.root, 131072)
+    with scratch(store.root, "stage") as tmp:
         from pathlib import Path
 
         base = Path(tmp)
@@ -324,9 +325,7 @@ async def _stage_history(client, store, destination, cid, start, end, ids, mode,
                 items = []
                 for raw in pack_rows:
                     message = normalize(raw, linked=linked)
-                    if not message or (
-                        (ids or mode != "html") and not await permitted(client, raw, linked=linked)
-                    ):
+                    if not message or not await permitted(client, raw, linked=linked):
                         skipped += 1
                         continue
                     data = asdict(message)

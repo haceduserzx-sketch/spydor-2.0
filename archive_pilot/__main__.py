@@ -16,7 +16,7 @@ from .diagnostics import diagnose
 from .export import check_snapshot, one_off, snapshot
 from .history import check_chat, normalize, pages
 from .issued import periods
-from .local import profile, single_instance
+from .local import profile, recover_scratch, single_instance
 from .media import resolve_link
 from .monitor import watch
 from .picker import launch
@@ -191,6 +191,7 @@ async def run(args):
         raise ValueError("Каталог выдачи должен быть вне рабочей базы")
     with single_instance(root):
         db = Store(root, args.owner, plan)
+        recover_scratch(root)
         dest = Directory(folder, plan)
         print("Каталог выдачи:", dest.root)
         action = args.action

@@ -26,6 +26,8 @@ class History:
         self.handler = None
 
     async def call(self, method, **kw):
+        if method == "getMessageProperties":
+            return {"can_be_saved": True, "can_be_forwarded": True}
         if method == "getChat":
             return {
                 "id": kw["chat_id"],
