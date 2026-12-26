@@ -24,7 +24,9 @@ def recover_scratch(root):
     """Только при удерживаемой блокировке текущего профиля после аварийной остановки."""
     root = Path(root).resolve()
     for child in root.glob("spydor-*-*"):
-        if not re.fullmatch(r"spydor-(stage|delivery|diagnostic)-[a-z0-9_]{8}", child.name):
+        if not re.fullmatch(
+            r"spydor-(stage|delivery|diagnostic|messenger)-[a-z0-9_]{8}", child.name
+        ):
             continue
         if child.is_symlink() or child.is_junction() or child.resolve().parent != root:
             continue

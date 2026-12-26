@@ -80,5 +80,5 @@ async function init() {
   } catch { report("Сессия недоступна. Откройте полную ссылку из терминала."); }
 }
 
-if (typeof document !== "undefined") init();
+if (typeof document !== "undefined" && document.getElementById("choices")) init();
 if (typeof module !== "undefined") module.exports = download;

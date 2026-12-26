@@ -56,7 +56,7 @@ class Delivery:
 
 
 @contextmanager
-def serve(delivery, cert, key, selector=None):
+def serve(delivery, cert, key, selector=None, *, messenger=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass  # Не журналировать токен ссылки.
@@ -77,7 +77,8 @@ def serve(delivery, cert, key, selector=None):
                 self.wfile.write(data)
 
         def do_POST(self):
-            if not selector or self.path != "/select":
+            upload = messenger and self.path == "/upload"
+            if not upload and (not selector or self.path != "/select"):
                 return self.reply(404)
             if self.headers.get(
                 "Origin", delivery.origin
@@ -88,7 +89,17 @@ def serve(delivery, cert, key, selector=None):
                 return self.reply(403)
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 8192:
+                if (
+                    self.headers.get("Transfer-Encoding")
+                    or len(self.headers.get_all("Content-Length", [])) != 1
+                ):
+                    return self.reply(400)
+                if upload:
+                    result = messenger.upload(
+                        self.rfile, length, self.headers.get("X-Extension", "")
+                    )
+                    return self.reply(200, json.dumps(result).encode(), "application/json")
+                if not 0 < length <= (65536 if messenger else 8192):
                     return self.reply(413)
                 payload = json.loads(self.rfile.read(length))
                 if not isinstance(payload, dict):
@@ -108,6 +119,17 @@ def serve(delivery, cert, key, selector=None):
             self.do_GET()
 
         def do_GET(self):
+            if messenger and self.path in ("/", "/messenger.js"):
+                name, mime = (
+                    ("messenger.html", "text/html")
+                    if self.path == "/"
+                    else ("messenger.js", "text/javascript")
+                )
+                return self.reply(
+                    200,
+                    (Path(__file__).parent / "web" / name).read_bytes(),
+                    mime + "; charset=utf-8",
+                )
             if selector and self.path in ("/", "/download.js"):
                 filename, mime = (
                     ("selector.html", "text/html")

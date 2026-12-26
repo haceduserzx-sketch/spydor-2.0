@@ -8,6 +8,7 @@ __pycache__/
 *.zip
 *.html
 !archive_pilot/web/selector.html
+!archive_pilot/web/messenger.html
 *.pem
 *.key
 downloads/

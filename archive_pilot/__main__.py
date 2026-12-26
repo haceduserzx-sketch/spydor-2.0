@@ -12,12 +12,14 @@ from zipfile import BadZipFile
 
 from .config import Plan
 from .demo import Fixture, demo
+from .demo_chat import DemoChat
 from .diagnostics import diagnose
 from .export import check_snapshot, one_off, snapshot
 from .history import check_chat, normalize, pages
 from .issued import periods
-from .local import profile, recover_scratch, single_instance
+from .local import profile, recover_scratch, scratch, single_instance
 from .media import resolve_link
+from .messenger import launch_messenger
 from .monitor import watch
 from .picker import launch
 from .storage import Directory
@@ -48,12 +50,23 @@ def cli():
     diag = sub.add_parser("diagnose", help="Сравнить источник, обработку и HTML без вывода текста")
     diag.add_argument("--id", type=int)
     diag.add_argument("--consent", action="store_true")
-    for action in ("picker", "reissue"):
+    for action in ("picker", "reissue", "messenger"):
         cmd = sub.add_parser(action, help="Локальная временная HTTPS-выдача")
         cmd.add_argument("--cert", type=Path, required=True)
         cmd.add_argument("--key", type=Path, required=True)
         cmd.add_argument("--seconds", type=int, default=600)
-        if action == "picker":
+        if action == "messenger":
+            cmd.add_argument(
+                "--chats",
+                type=int,
+                nargs="+",
+                required=True,
+                help="Разрешённые личные тестовые чаты",
+            )
+            cmd.add_argument(
+                "--allow-send", action="store_true", help="Разрешить отправку после подтверждения"
+            )
+        elif action == "picker":
             cmd.add_argument("chat", type=int)
             cmd.add_argument("--ids", type=int, nargs="+", required=True)
         else:
@@ -110,6 +123,8 @@ async def telegram(args, store, dest):
         a = args.action
         if a == "login":
             return {"connected": store.owner}
+        if a == "messenger":
+            return await launch_messenger(args, store, api)
         if a == "diagnose":
             return await diagnose(store, api, args.id, args.consent)
         if a == "reissue":
@@ -195,8 +210,12 @@ async def run(args):
     if folder == root or root in folder.parents:
         raise ValueError("Каталог выдачи должен быть вне рабочей базы")
     with single_instance(root):
-        db = Store(root, args.owner, plan)
         recover_scratch(root)
+        if args.action == "messenger" and not args.owner:
+            with scratch(root, "messenger") as folder:
+                demo_root = Path(folder)
+                return await launch_messenger(args, Store(demo_root, 0, plan), DemoChat(demo_root))
+        db = Store(root, args.owner, plan)
         dest = Directory(folder, plan)
         print("Каталог выдачи:", dest.root)
         action = args.action

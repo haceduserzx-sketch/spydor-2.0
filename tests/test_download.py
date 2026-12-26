@@ -20,7 +20,9 @@ from zipfile import ZipFile
 from test_media import Files
 
 from archive_pilot.config import Plan
+from archive_pilot.demo_chat import DemoChat
 from archive_pilot.download import Delivery, serve
+from archive_pilot.messenger import Messenger
 from archive_pilot.picker import picker
 from archive_pilot.store import Store
 
@@ -70,6 +72,44 @@ class Download(unittest.TestCase):
         self.addCleanup(con.close)
         self.addCleanup(res.close)
         return res
+
+    def test_messenger(self):
+        store = Store(self.path / "profile", 0, Plan.load("pilot.toml"))
+        client = DemoChat(store.root)
+        app = Messenger(client, store, {107: "Медиа"}, self.folder, True)
+        with serve(app.delivery, self.cert, self.key, app.request, messenger=app) as d:
+            headers = {
+                "Authorization": "Bearer " + d.access,
+                "Origin": d.origin,
+                "X-Extension": "mp4",
+            }
+
+            def post(action, **data):
+                res = self.request(
+                    d.origin + "/select",
+                    "POST",
+                    headers,
+                    json.dumps(dict(action=action, chat=107, **data)),
+                )
+                self.assertEqual(res.status, 200)
+                return json.load(res)
+
+            self.assertIn("messenger.js", self.request(d.origin + "/").read().decode())
+            self.assertIn("confirm", self.request(d.origin + "/messenger.js").read().decode())
+            post("open")
+            url = d.origin + "/upload"
+            self.assertEqual(self.request(url, "POST", body=b"x").status, 403)
+            self.assertEqual(
+                self.request(
+                    url, "POST", dict(headers, Origin="https://invalid.test"), b"x"
+                ).status,
+                403,
+            )
+            upload = json.load(self.request(url, "POST", headers, b"sample bytes"))
+            preview = post("prepare", kind="video", text="тест", **upload)
+            self.assertEqual(len(client.chats[107]), 2)
+            self.assertEqual(post("confirm", token=preview["token"])["state"], "sent")
+            self.assertFalse(list(self.folder.iterdir()))
 
     def test_selection(self):
         store = Store(self.path / "profile", 42, Plan.load("pilot.toml"))

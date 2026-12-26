@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Spydor · Диалоги</title>
+<style>
+:root{color-scheme:light dark;--bg:#e4f0f5;--panel:#fff;--fg:#15293e;--muted:#4f6578;--soft:#eff4f7;--accent:#1267ae;--out:#d5f6e1;--line:#cedee6}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1a27;--panel:#182b3e;--fg:#e9f2fe;--muted:#adc4d9;--soft:#243c54;--accent:#196eb7;--out:#1c524d;--line:#29445d}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+[hidden]{display:none!important}body,main{height:100dvh}main{max-width:1250px;margin:auto;display:grid;grid-template-columns:290px minmax(0,1fr)}
+aside,header,footer,dialog{background:var(--panel);padding:16px}aside{border-right:1px solid var(--line);display:flex;flex-direction:column;gap:14px;min-height:0;overflow:auto}
+h1,h2,p{margin:0}h1{font-size:20px;letter-spacing:2px}h2{font-size:17px}small,time{color:var(--muted);font-size:12px}
+input,textarea,button,select{font:inherit;border:0;border-radius:11px;padding:10px 12px;background:var(--soft);color:inherit;min-width:0}
+input[type=checkbox]{width:19px;height:19px;accent-color:var(--accent)}button{cursor:pointer;font-weight:550}button:disabled{opacity:.5;cursor:default}
+button:hover{filter:brightness(.94)}.primary,[aria-current=true]{background:var(--accent);color:white}
+nav{display:grid;gap:6px}nav button{text-align:left;overflow-wrap:anywhere}
+section{min-height:0;display:flex;flex-direction:column}header,footer{display:grid;gap:8px}header{border-bottom:1px solid var(--line)}
+.line{display:flex;flex-wrap:wrap;align-items:center;gap:7px}.grow{flex:1;min-width:85px}progress{width:100%;accent-color:var(--accent)}
+#feed{flex:1;display:flex;flex-direction:column;overflow:auto;gap:9px;padding:18px;background:radial-gradient(ellipse at top left,#66c8ae26,transparent 65%)}
+article{align-self:flex-start;background:var(--panel);max-width:85%;border-radius:17px 17px 17px 3px;padding:10px 13px;box-shadow:0 2px 3px #0000000a}
+article.mine{align-self:flex-end;background:var(--out);border-radius:17px 17px 3px 17px}
+article p,pre{white-space:pre-wrap;overflow-wrap:anywhere}article button{background:transparent;font-size:13px;padding:4px;color:var(--muted)}
+#notice{padding:6px 14px;font-size:13px;background:var(--panel);color:var(--muted)}#notice:empty{display:none}
+textarea{width:100%;resize:vertical}#file{max-width:100%}dialog{width:min(92%,440px);border:1px solid var(--line);border-radius:18px;color:var(--fg)}
+dialog::backdrop{background:#0c192992}pre{font:inherit;max-height:45vh;overflow:auto}#back{display:none}#empty{margin:auto;color:var(--muted)}
+@media(max-width:720px){main{display:block}aside,section{height:100dvh}main:not(.open) section,main.open aside{display:none}
+#back{display:block}header,footer{padding:9px}button,select,input{font-size:14px;padding:9px}#feed{padding:10px}article{max-width:94%}}
+</style>
+<script defer src="/download.js"></script><script defer src="/messenger.js"></script>
+</head>
+<body>
+<main id="app">
+<aside>
+<h1>SPYDOR</h1>
+<b id="account">Проверяем сессию…</b>
+<small>Тестовый клиент Telegram через TDLib. В подключённом диалоге видны статусы чтения и набора текста.</small>
+<input type="search" id="filter" placeholder="Найти чат" aria-label="Найти чат">
+<nav id="chats"></nav>
+<div><small>Постоянный архив</small><progress id="bar" value="0" max="100"></progress><p id="quota"></p></div>
+<small>Разовые выгрузки не расходуют квоту. Исчезающие сообщения не сохраняются.</small>
+</aside>
+<section>
+<header id="header" hidden>
+<div class="line"><button id="back">‹ Чаты</button><h2 class="grow" id="title"></h2><button id="watch"></button></div>
+<div class="line"><button id="archive">Архив</button><input class="grow" id="query" type="search" maxlength="200" aria-label="Поиск сообщений" placeholder="Поиск сообщений"><button id="find">Найти</button><button id="refresh" title="Обновить">↻</button></div>
+<div class="line"><button id="older">Ранее</button><button id="latest">В начало выдачи</button><small class="grow" id="usage"></small></div>
+</header>
+<div id="empty">Выберите диалог</div>
+<div id="feed" hidden></div>
+<div id="notice" role="status"></div>
+<footer id="tools" hidden>
+<div class="line" id="selection" hidden>
+<select id="format" aria-label="Формат"><option value="both">HTML + медиа</option><option value="media">Оригиналы</option><option value="html">HTML</option><option value="txt">Текст</option></select>
+<button id="export">Подготовить</button><button class="primary" id="save" hidden>Скачать</button>
+</div>
+<div id="compose" hidden>
+<button id="reply" hidden></button>
+<textarea id="text" rows="2" maxlength="4096" placeholder="Сообщение или подпись" aria-label="Текст"></textarea>
+<div class="line"><input id="file" class="grow" type="file" aria-label="Вложение">
+<select id="kind" aria-label="Тип вложения" hidden>
+<option value="document">Документ</option><option value="photo">Фото</option><option value="video">Видео</option><option value="round">Кружок</option><option value="voice">Голосовое</option><option value="audio">Аудио</option><option value="animation">GIF</option><option value="sticker">Стикер</option>
+</select><button id="prepare" class="primary">Проверить и отправить</button></div>
+</div>
+</footer>
+</section>
+</main>
+<dialog id="confirm"><h2>Подтвердите отправку</h2><pre id="summary"></pre><div class="line"><button id="cancel">Отмена</button><button class="primary" id="send">Отправить</button></div></dialog>
+</body></html>
