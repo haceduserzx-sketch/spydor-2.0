@@ -1,5 +1,6 @@
 """Фактическая передача по loopback TLS, без Telegram и внешних загрузок."""
 
+import base64
 import hashlib
 import http.client
 import io
@@ -17,6 +18,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
+from test_beta import build, init
 from test_media import Files
 
 from archive_pilot.config import Plan
@@ -36,6 +38,7 @@ class Download(unittest.TestCase):
         if not Path(openssl).is_file():
             self.skipTest("Для локальной проверки TLS нужен OpenSSL")
         self.key = self.path / "private.pem"
+        self.openssl = str(openssl)
         self.cert = self.path / "tls.pem"
         subprocess.run(
             [
@@ -72,6 +75,115 @@ class Download(unittest.TestCase):
         self.addCleanup(con.close)
         self.addCleanup(res.close)
         return res
+
+    def test_beta_tls(self):
+        portal = build(self.path, 2)
+        self.addCleanup(portal.close)
+        with serve(self.d, self.cert, self.key, portal=portal) as d:
+            origin = d.origin
+
+            def post(path, body, cookie="", source=origin):
+                return self.request(
+                    origin + path, "POST", {"Origin": source, "Cookie": cookie}, json.dumps(body)
+                )
+
+            self.assertEqual(post("/select", {"action": "list"}).status, 401)
+            self.assertEqual(
+                post("/session", {"initData": init(107)}, source="https://invalid.test").status, 403
+            )
+
+            def login(uid):
+                res = post("/session", {"initData": init(uid)})
+                self.assertEqual(res.status, 200)
+                self.assertIn("HttpOnly", res.getheader("Set-Cookie"))
+                return res.getheader("Set-Cookie").split(";")[0]
+
+            token = login(107)
+            other = login(106)
+            self.assertEqual(post("/select", dict(action="open", chat=107), token).status, 200)
+            res = post("/select", dict(action="preview", chat=107, mid=2), token)
+            self.assertEqual(res.status, 200)
+            url = json.load(res)["url"]
+            self.assertEqual(self.request(url, headers={"Cookie": other}).status, 404)
+            self.assertEqual(self.request(url).status, 404)
+            with self.request(url, headers={"Cookie": token, "Range": "bytes=0-63"}) as res:
+                self.assertEqual(res.status, 206)
+                self.assertEqual(res.getheader("Content-Type"), "image/jpeg")
+                self.assertEqual(len(res.read()), 64)
+            self.assertEqual(post("/select", dict(action="logout"), token).status, 200)
+            self.assertEqual(self.request(url, headers={"Cookie": token}).status, 404)
+
+    @unittest.skipUnless(os.getenv("SPYDOR_CHROME"), "Нужен изолированный Chrome")
+    def test_beta_mobile(self):
+        portal = build(self.path, 2)
+        self.addCleanup(portal.close)
+        key = subprocess.check_output(
+            [self.openssl, "pkey", "-in", str(self.key), "-pubout", "-outform", "DER"]
+        )
+        pin = base64.b64encode(hashlib.sha256(key).digest()).decode()
+        prefix = "window.Telegram={WebApp:{ready(){},initData:" + json.dumps(init(106)) + "}};"
+        driver = """
+        window.addEventListener("load",async()=>{
+          const pick=(root,t)=>[...document.querySelectorAll(root+" button")].find(b=>b.textContent.includes(t));
+          const wait=async(test)=>{for(let i=0;i<200;i++){if(test())return;await new Promise(r=>setTimeout(r,25));}throw Error("timeout");};
+          const mark=t=>document.body.dataset.check=t;
+          mark("login");
+          await wait(()=>pick("nav","106"));
+          mark("dialog");
+          await pick("nav","106").onclick();
+          mark("row");
+          if(!document.querySelector("article strong")||document.documentElement.scrollWidth>innerWidth)return;
+          await pick("#feed","Сверить").onclick();
+          if(!document.querySelector("#sheet").textContent.includes("TDLib"))return;
+          mark("profile");
+          document.querySelector("#sheet").close();
+          document.querySelector("#back").click();
+          await pick("aside","Профиль").onclick();
+          if(!pick("#sheet","30 дней"))return;
+          document.querySelector("#sheet").close();
+          mark("admin");
+          await pick("aside","Админ").onclick();
+          document.querySelector("#sheet select").value="107";
+          await pick("#sheet","Открыть профиль").onclick();
+          if(document.querySelector("#account").textContent.includes("Диагностика"))mark("ok");
+        });
+        """
+        original = Path.read_bytes
+
+        def inject(path):
+            js = original(path)
+            if path.name == "beta.js":
+                return prefix.encode() + js + driver.encode()
+            return js
+
+        with (
+            patch.object(Path, "read_bytes", inject),
+            serve(self.d, self.cert, self.key, portal=portal) as d,
+        ):
+            result = subprocess.run(
+                [
+                    os.environ["SPYDOR_CHROME"],
+                    "--headless",
+                    "--disable-background-networking",
+                    "--disable-extensions",
+                    "--no-first-run",
+                    "--user-data-dir=" + str(self.path / "browser"),
+                    "--ignore-certificate-errors-spki-list=" + pin,
+                    "--host-resolver-rules=MAP telegram.org ~NOTFOUND",
+                    "--no-proxy-server",
+                    "--virtual-time-budget=8500",
+                    "--window-size=390,844",
+                    "--dump-dom",
+                    d.origin + "/",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=45,
+            )
+            html = result.stdout.decode("utf8", "replace")
+            self.assertTrue(
+                'data-check="ok"' in html, html[html.find("<body") : html.find("<body") + 500]
+            )
 
     def test_messenger(self):
         store = Store(self.path / "profile", 0, Plan.load("pilot.toml"))

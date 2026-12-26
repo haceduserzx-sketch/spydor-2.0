@@ -1,8 +1,9 @@
 "use strict";
 const el = id => document.getElementById(id);
-const token = location.hash.slice(1);
+const beta = window.SpydorBeta;
+const token = beta ? "" : location.hash.slice(1);
 history.replaceState(null, "", "/");
-const headers = { Authorization: "Bearer " + token };
+const headers = beta ? {} : { Authorization: "Bearer " + token };
 let account, chat, archived = false, reply = null, downloadInfo, confirmation;
 let cursor = 0, query = "", working = false, typingAt = 0, newest = true;
 const selected = new Set();
@@ -13,7 +14,8 @@ const mb = n => (n / 1000000).toLocaleString("ru", {maximumFractionDigits: 3}) +
 async function api(action, data = {}) {
   const result = await fetch("/select", {method: "POST", cache: "no-store", redirect: "error",
     headers: {...headers, "Content-Type": "application/json"},
-    body: JSON.stringify({action, chat, ...data})});
+    body: JSON.stringify({action, chat, scope:account?.owner, ...data})});
+  if (beta && result.status===401) beta.lock();
   if (!result.ok) throw Error("Запрос отклонён. Проверьте доступ, выбранный формат и срок сессии.");
   return result.json();
 }
@@ -38,6 +40,7 @@ function quota(q) {
 function dialogs() {
   el("chats").replaceChildren();
   for (const item of account.dialogs) {
+    if (item.hidden && !beta?.showHidden) continue;
     if (!item.title.toLowerCase().includes(el("filter").value.toLowerCase())) continue;
     const b = document.createElement("button");
     b.textContent = item.title + " · " + item.id;
@@ -53,6 +56,7 @@ function dialogs() {
       el("app").classList.add("open");
       dialogs();
       await render(data);
+      beta?.opened(item);
     });
     el("chats").append(b);
   }
@@ -118,6 +122,7 @@ async function render(data) {
       line.append(b);
     }
     row.append(body,line);
+    beta?.message(row,r,body,box);
   }
   if (!data.rows.length) feed.textContent = archived ? "Нет доступных записей архива" : "Нет сообщений";
   feed.scrollTop = feed.scrollHeight;
@@ -159,7 +164,7 @@ el("export").onclick = run(async () => {
   el("save").hidden = false;
   report("Пропущено сообщений — " + result.skipped + ". Недоступно вложений — " + result.missing + ".");
 });
-el("save").onclick = () => download(downloadInfo,window.Telegram?.WebApp,file => {
+el("save").onclick = () => download(downloadInfo,beta ? null : window.Telegram?.WebApp,file => {
   const a = document.createElement("a");
   a.href = file.url; a.download = file.file_name; a.click();
 },report);
@@ -179,7 +184,7 @@ el("prepare").onclick = run(async () => {
   const file = el("file").files[0];
   if (file) {
     const ext = file.name.split(".").pop().toLowerCase();
-    const res = await fetch("/upload",{method:"POST",redirect:"error",body:file,
+    const res = beta ? await beta.upload(file,ext) : await fetch("/upload",{method:"POST",redirect:"error",body:file,
       headers:{...headers,"X-Extension":/^[a-z0-9]{1,10}$/.test(ext)?ext:"bin"}});
     if (!res.ok) throw Error("Файл не загружен. Предел стенда 500 МБ.");
     upload = (await res.json()).upload;
@@ -218,16 +223,18 @@ el("send").onclick = run(async () => {
   report(account.demo ? "Тест сохранён в памяти демо" : "Отправку подтвердил Telegram");
 });
 run(async () => {
+  if (beta) await beta.login();
   account = await api("list");
   el("account").textContent = account.demo ? "Демо · без сети Telegram" : "Аккаунт " + account.owner;
   dialogs(); quota(account.quota);
+  beta?.ready();
   window.Telegram?.WebApp?.ready?.();
 })().then(() => { if (!account) el("account").textContent = "Сессия недоступна"; });
 
 // Не сдвигать историю и не сбрасывать выбор при просмотре ранних сообщений.
 setInterval(() => {
   const feed = el("feed");
-  if (!chat || !newest || archived || query || working || confirmation || selected.size ||
+  if (!chat || !newest || archived || query || working || confirmation || selected.size || document.querySelector("dialog[open], audio[data-playing], video[data-playing]") ||
       document.visibilityState !== "visible" || !feed.offsetHeight || reply ||
       el("text").value || el("file").files.length || (el("notice").textContent && Date.now()-noticeAt < 30000) ||
       feed.scrollHeight - feed.scrollTop - feed.clientHeight > 20) return;

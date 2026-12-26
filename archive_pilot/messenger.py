@@ -321,7 +321,7 @@ class Messenger:
             cursor = min(mid, cursor or mid)
             m = normalize(item)
             if not m or not await permitted(self.api, item):
-                if selected and disappearing(item):
+                if selected and not self.readonly and disappearing(item):
                     self.store.apply(
                         {
                             "@type": "updateMessageEphemeralContent",
@@ -341,6 +341,7 @@ class Messenger:
                 id=mid,
                 text=saved[mid]["text"] if archived else m.text,
                 kind=m.kind,
+                live=bool(m.kind == "messagePhoto" and item["content"].get("video")),
                 date=m.sent,
                 out=m.outgoing,
                 **display(m),

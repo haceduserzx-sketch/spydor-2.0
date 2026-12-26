@@ -125,6 +125,10 @@ def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, po
                         result = portal.request(self.session(), data)
                 return self.reply(200, json.dumps(result).encode(), "application/json", cookie)
             except PermissionError:
+                try:
+                    portal.current(self.session())
+                except PermissionError:
+                    return self.reply(401)
                 return self.reply(403)
             except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 return self.reply(400)
