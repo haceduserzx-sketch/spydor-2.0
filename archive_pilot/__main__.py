@@ -12,6 +12,7 @@ from zipfile import BadZipFile
 
 from .config import Plan
 from .demo import Fixture, demo
+from .diagnostics import diagnose
 from .export import check_snapshot, one_off, snapshot
 from .history import check_chat, normalize, pages
 from .issued import periods
@@ -44,6 +45,9 @@ def cli():
     }.items():
         sub.add_parser(action, help=help_text)
     sub.add_parser("grant-demo", help="Добавить тестовый пакет").add_argument("receipt")
+    diag = sub.add_parser("diagnose", help="Сравнить источник, обработку и HTML без вывода текста")
+    diag.add_argument("--id", type=int)
+    diag.add_argument("--consent", action="store_true")
     for action in ("picker", "reissue"):
         cmd = sub.add_parser(action, help="Локальная временная HTTPS-выдача")
         cmd.add_argument("--cert", type=Path, required=True)
@@ -101,8 +105,10 @@ async def telegram(args, store, dest):
         a = args.action
         if a == "login":
             return {"connected": store.owner}
+        if a == "diagnose":
+            return await diagnose(store, api, args.id, args.consent)
         if a == "reissue":
-            return await launch(args,store,dest)
+            return await launch(args, store, dest)
         if a == "picker":
             await check_chat(api, args.chat)
             return await launch(args, store, dest, api)
@@ -188,6 +194,13 @@ async def run(args):
         dest = Directory(folder, plan)
         print("Каталог выдачи:", dest.root)
         action = args.action
+        if action == "diagnose":
+            if not args.owner:
+                return await diagnose(db, mid=args.id)
+            if not args.id or not args.consent:
+                raise PermissionError(
+                    "Нужны --id и --consent для своего тестового сообщения в Избранном"
+                )
         if action == "demo":
             return await demo(db, dest)
         if action == "reissue" and not args.owner:
