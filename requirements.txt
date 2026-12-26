@@ -1,0 +1,3 @@
+tdjson==1.8.73
+qrcode==8.2
+colorama==0.4.6 ; sys_platform == 'win32'

@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.db*
+*.sqlite*
+*.session*
+.env*
+.venv/
+*.zip
+*.html
+downloads/
+var/
+.pytest_cache/
+*.log
+*.part
+.ruff_cache/
