@@ -1,13 +1,17 @@
 # Синтетический пример для --check. Заменить ID на согласованные аккаунты в личном файле вне Git.
 admin = 106
 allow_send = false
+public_access = false
+developer_mode = true
 
 [[accounts]]
 id = 106
 chats = [107]
+retained_chats = []
 diagnostic_consent = true
 
 [[accounts]]
 id = 107
 chats = [106]
+retained_chats = []
 diagnostic_consent = true

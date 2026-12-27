@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS assets(
 CREATE TABLE IF NOT EXISTS pending_media(
  chat INTEGER, mid INTEGER, retry INTEGER DEFAULT 0, PRIMARY KEY(chat,mid),
  FOREIGN KEY(chat,mid) REFERENCES heads(chat,mid) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS approved_copies(
+ chat INTEGER,mid INTEGER,verified INTEGER DEFAULT 0,retry INTEGER DEFAULT 0,
+ PRIMARY KEY(chat,mid),FOREIGN KEY(chat,mid) REFERENCES heads(chat,mid) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS garbage(name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS incoming(name TEXT PRIMARY KEY);
 CREATE TRIGGER IF NOT EXISTS retire_asset AFTER DELETE ON assets
@@ -69,6 +72,7 @@ class Store:
         self.media = self.root / "media"
         self.vault = self.root.parent / f"verified-{owner}"
         self.managed = False
+        self.retained_chats = frozenset()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.tx() as db:
             db.executescript(SCHEMA)
@@ -246,7 +250,7 @@ class Store:
                     "UPDATE watch SET checked=? WHERE chat=?", (checked or int(time.time()), cid)
                 )
 
-    def apply(self, update, history=False):
+    def apply(self, update, history=False, *, verified=False):
         with self.tx() as db:
             kind = update["@type"]
             raw = update.get("message", {})
@@ -279,6 +283,27 @@ class Store:
                             ).fetchone()
                         ):
                             continue
+                        if (
+                            update["is_permanent"]
+                            and cid in self.retained_chats
+                            and db.execute(
+                                "SELECT 1 FROM approved_copies WHERE chat=? AND mid=? AND verified=1",
+                                (cid, mid),
+                            ).fetchone()
+                        ):
+                            if db.execute(
+                                "UPDATE heads SET status='retained' WHERE chat=? AND mid=? AND status='visible'",
+                                (cid, mid),
+                            ).rowcount:
+                                db.execute(
+                                    "DELETE FROM pending_media WHERE chat=? AND mid=?", (cid, mid)
+                                )
+                                db.execute(
+                                    "INSERT INTO events(chat,mid,kind,received,weight) VALUES(?,?,'retained',?,0)",
+                                    (cid, mid, time.time_ns()),
+                                )
+                                db.execute("UPDATE profile SET generation=generation+1")
+                            continue
                         self.hide(db, cid, mid, "deleted" if update["is_permanent"] else "lost")
                 return
             mid = raw.get("id", update.get("message_id"))
@@ -288,6 +313,8 @@ class Store:
                 (cid, mid),
             ).fetchone()
             if head and head["status"] != "visible":
+                if head["status"] == "retained" and kind == "updateMessageEphemeralContent":
+                    self.hide(db, cid, mid, "restricted")
                 return
             old = Message(**json.loads(head["body"])) if head else None
             if kind == "updateMessageEphemeralContent":
@@ -309,18 +336,32 @@ class Store:
                     ).fetchone()
                 ):
                     return
-                if old and history and msg.edited < head["edited"]:
-                    return
-                if old and history and msg.edited == head["edited"] and old.details == msg.details:
-                    return
                 if old and msg.edited < head["edited"]:
                     return
+                same = old and replace(old, edited=msg.edited, details=msg.details) == msg
+                if verified and same and cid in self.retained_chats:
+                    db.execute(
+                        "UPDATE approved_copies SET verified=1 WHERE chat=? AND mid=?", (cid, mid)
+                    )
+                if same and old.details != msg.details:
+                    before = dict(old.details or {})
+                    after = dict(msg.details or {})
+                    before.pop("reactions", None)
+                    after.pop("reactions", None)
+                    if before == after:
+                        return self.record(db, cid, mid, "reactions", msg, None)
                 if old and replace(old, edited=msg.edited) == msg:
                     if msg.edited > head["edited"]:
                         return self.record(db, cid, mid, "edited", None, msg.edited)
                     return
                 return self.record(
-                    db, cid, mid, "history" if history else "received", msg, msg.edited or msg.sent
+                    db,
+                    cid,
+                    mid,
+                    "history" if history else "received",
+                    msg,
+                    msg.edited or msg.sent,
+                    verified=verified,
                 )
             if not old:
                 if kind in ("updateMessageContent", "updateMessageEdited"):
@@ -366,7 +407,7 @@ class Store:
                 ):
                     return self.record(db, cid, mid, "content", changed, None)
 
-    def record(self, db, cid, mid, kind, msg, remote):
+    def record(self, db, cid, mid, kind, msg, remote, *, verified=False):
         payload = encode(asdict(msg)) if msg else None
         weight = len(payload or b"") + 64
         q = self.quota(db)
@@ -387,6 +428,11 @@ class Store:
                 (cid, mid, cursor.lastrowid, msg.edited),
             )
             if self.managed and kind != "reactions":
+                if cid in self.retained_chats:
+                    db.execute(
+                        "INSERT OR REPLACE INTO approved_copies(chat,mid,verified) VALUES(?,?,?)",
+                        (cid, mid, int(verified)),
+                    )
                 db.execute("DELETE FROM assets WHERE chat=? AND mid=?", (cid, mid))
                 if msg.kind != "messageText":
                     db.execute(

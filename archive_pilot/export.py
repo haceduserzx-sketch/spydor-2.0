@@ -57,7 +57,7 @@ def view(row):
         else {"messageVoiceNote": "voice", "messageVideoNote": "video_note"}.get(
             m["kind"], m["kind"].removeprefix("message").lower()
         ),
-        is_deleted=False,
+        is_deleted=m.get("retained", False),
     )
 
 
@@ -118,11 +118,20 @@ def pack(
                 links.append(f'<li><a href="{path}">{title} ({len(batch)})</a></li>')
                 batch.clear()
 
+            starts = iter(meta.get("page_starts", []))
+            next_part = next(starts, None)
             for body, chat in rows:
-                if current != chat or len(batch) >= meta.get("page_size", store.plan.part):
+                entry = view((body,))
+                boundary = next_part is not None and entry.msg_id >= next_part
+                while next_part is not None and entry.msg_id >= next_part:
+                    next_part = next(starts, None)
+                if (
+                    boundary
+                    or current != chat
+                    or len(batch) >= meta.get("page_size", store.plan.part)
+                ):
                     flush()
                 current = chat
-                entry = view((body,))
                 for asset in (
                     entry.local_path,
                     entry.live_path,
@@ -202,9 +211,9 @@ def verify(destination, name, expected, meta=None, db=None):
 
 
 def snapshot_rows(db):
-    rows = db.execute("""SELECT e.body,h.chat,h.mid FROM heads h JOIN events e ON h.seq=e.seq
-            WHERE h.status='visible' ORDER BY h.chat,h.mid""")
-    for body, chat, mid in rows:
+    rows = db.execute("""SELECT e.body,h.chat,h.mid,h.status FROM heads h JOIN events e ON h.seq=e.seq
+            WHERE h.status IN ('visible','retained') ORDER BY h.chat,h.mid""")
+    for body, chat, mid, status in rows:
         versions = [
             json.loads(r[0])["text"]
             for r in db.execute(
@@ -214,6 +223,7 @@ def snapshot_rows(db):
             )
         ]
         data = json.loads(body)
+        data["retained"] = status == "retained"
         if len(set(versions)) > 1:
             data["versions"] = versions[::-1]
         for key, name in db.execute(
@@ -280,11 +290,11 @@ def check_snapshot(store, destination, name, *, confirm=None):
                 """INSERT INTO issued(name,chat,day,amount)
                 SELECT ?,h.chat,CAST(json_extract(CAST(e.body AS TEXT),'$.sent') AS INTEGER)/86400,count(*)
                 FROM heads h JOIN events e ON e.seq=h.seq
-                WHERE h.status='visible' GROUP BY h.chat,3""",
+                WHERE h.status IN ('visible','retained') GROUP BY h.chat,3""",
                 (name,),
             )
             db.execute("""INSERT INTO exported_through SELECT chat,max(mid) FROM heads
-                WHERE status='visible' GROUP BY chat
+                WHERE status IN ('visible','retained') GROUP BY chat
                 ON CONFLICT(chat) DO UPDATE SET mid=max(mid,excluded.mid)""")
             db.execute("DELETE FROM heads")
             db.execute("DELETE FROM events")
@@ -507,10 +517,19 @@ async def _stage_history(
                 if options:
                     meta["unconfirmed_boundary"] = options.boundary
                     meta["page_size"] = options.page_size
+                    meta["page_starts"] = getattr(options, "page_starts", [])
                     options.progress(count + skipped, "Упаковка и проверка SHA-256")
                 rows = db.execute("SELECT body,? FROM rows ORDER BY mid", (cid,))
                 estimate = (
-                    size * 4 + (count // meta.get("page_size", store.plan.part) + 1) * 1_500_000
+                    size * 4
+                    + (
+                        max(
+                            count // meta.get("page_size", store.plan.part),
+                            len(meta.get("page_starts", [])),
+                        )
+                        + 1
+                    )
+                    * 1_500_000
                 )
                 name, (digest, length) = pack(
                     destination, store, rows, meta, estimate + media_size, staged=base

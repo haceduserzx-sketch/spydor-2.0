@@ -14,14 +14,18 @@ from zipfile import BadZipFile, ZipFile
 from .accounts import Account, audit, integer, line, notice, now
 from .capture import enable
 from .convert import convert
+from .errors import UNFINISHED, ApiError, unsupported
 from .export import check_snapshot, snapshot, verify
 from .gate import Gate
-from .history import check_chat, normalize
+from .history import SponsoredChannel, check_chat, normalize
 from .issued import periods, reissue
-from .jobs import Jobs, avatar, day, make_plan
+from .jobs import Jobs, avatar, day, make_plan, part_range
+from .journal import configure, inspect_item
+from .library import media_request
 from .media import permitted, stage, sticker_thumbnail
 from .messenger import Messenger
 from .presentation import comparison
+from .search import search
 from .storage import Vault
 
 
@@ -46,6 +50,7 @@ class Portal:
         self.vaults = {}
         for uid, (_, store) in profiles.items():
             enable(store)
+            configure(store, roster.retained_chats.get(uid, ()))
             self.vaults[uid] = Vault(store)
             self.import_receipts(store, self.vaults[uid])
             self.vaults[uid].expire()
@@ -124,6 +129,10 @@ class Portal:
                             keep.add(record[0])
                     if app.pending and app.pending[1] <= time.monotonic():
                         app.discard()
+                    if app.file and not app.pending and app.upload_until <= time.monotonic():
+                        app.discard()
+                    if app.clip:
+                        keep.add(app.clip[1])
                     if app.file:
                         keep.add(app.file[1])
                     for source, target in list(app.trusted_download.items()):
@@ -176,6 +185,9 @@ class Portal:
         app.delivery.origin = self.origin
         app.vault = self.vaults[target]
         app.delivery.vault = app.vault.root
+        app.delivery.media = store.media.resolve()
+        app.search_page = None
+        app.search_lock = threading.Lock()
         app.epoch = epoch
         app.readonly = actor != target
         app.actor = actor
@@ -204,8 +216,8 @@ class Portal:
             app = self.current(token)
             cid = app.trusted_download.get(path)
             for subject in cid if isinstance(cid, tuple) else (cid,):
-                if subject and subject > 0:
-                    self.gate.active(subject)
+                if subject:
+                    self.check_scope(app, subject)
             found = app.delivery.find(path)
             if found and found[0].parent == app.vault.root:
                 with app.store.tx() as db:
@@ -228,14 +240,15 @@ class Portal:
                 and time.monotonic() < min(session[2], ticket[1])
             )
 
-    def upload(self, token, stream, length, ext):
+    def upload(self, token, stream, length, ext, primary=None):
         app = self.current(token)
         if app.readonly:
             raise PermissionError
         with self.locks[app.store.owner], self.heavy:
             if self.current(token) is not app:
                 raise PermissionError
-            return app.upload(stream, length, ext)
+            self.check_scope(app, app.opened)
+            return app.upload(stream, length, ext, primary)
 
     def admin(self, uid, p):
         if uid != self.roster.admin:
@@ -302,26 +315,45 @@ class Portal:
     def request(self, token, p):
         viewer = self.gate.viewer(token)
         action = p["action"]
+        if not isinstance(action, str):
+            raise ApiError("invalid_action", "Нужна строка действия.")
         if action == "logout":
             with self.gate.lock:
                 self.gate.sessions.pop(token, None)
             return {}
         if action == "switch":
+            target = p.get("account_id", p.get("target"))
+            if type(target) is not int or p.get("target", target) != target:
+                raise PermissionError
             with self.mutex:
                 with self.locks[self.views[token].store.owner]:
-                    self.switch(token, p["target"])
-            return {"ok": True}
-        if action in ("members", "manage", "broadcast"):
-            return self.admin(viewer, p)
+                    self.switch(token, target)
+            return {"ok": True, "account_id": target}
         app = self.current(token)
         owner = app.store.owner
-        if p.get("scope", owner) != owner:
+        if any(
+            type(p.get(k, owner)) is not int or p.get(k, owner) != owner
+            for k in ("account_id", "scope")
+        ):
             raise PermissionError
+        if action in ("members", "manage", "broadcast"):
+            if app.readonly and action != "members":
+                raise PermissionError
+            return self.admin(viewer, p)
+        if action == "search_all":
+            if not app.search_lock.acquire(False):
+                raise ApiError("search_busy", "Предыдущий поиск ещё не завершён.", 409)
+            try:
+                return asyncio.run(search(self, token, app, p))
+            finally:
+                app.search_lock.release()
         if action == "ping":
             return {"ok": True}
         if action == "job":
             return self.jobs.status(app)
         if action == "stop":
+            if not self.jobs.current.get(app, {}).get("running"):
+                raise ApiError("job_idle", "Нет активной выгрузки.", 409)
             self.jobs.current[app]["stop"].set()
             return {}
         if self.jobs.current.get(app, {}).get("running"):
@@ -335,7 +367,11 @@ class Portal:
             return result
 
     def check_scope(self, app, cid):
-        if type(cid) is not int or cid not in app.dialogs:
+        if (
+            type(cid) is not int
+            or cid not in app.dialogs
+            or cid in getattr(app.api, "denied_chats", ())
+        ):
             raise PermissionError
         if cid > 0:
             self.gate.active(cid)
@@ -344,6 +380,28 @@ class Portal:
         op = p["action"]
         uid = app.store.owner
         acc = self.accounts[uid]
+        developer = app.actor == self.roster.admin and self.roster.developer_mode
+        if op in UNFINISHED or op in ("view_once", "unlocker", "antilock", "save_ephemeral"):
+            unsupported(op)
+        if op == "capabilities":
+            return dict(
+                account_id=uid,
+                developer_mode=developer,
+                readonly=app.readonly,
+                todo=UNFINISHED,
+                limits={"ephemeral": "telegram_only", "protected": "denied", "payments": "sandbox"},
+                media=[
+                    "document",
+                    "photo",
+                    "live_photo",
+                    "video",
+                    "round",
+                    "audio",
+                    "voice",
+                    "animation",
+                    "sticker",
+                ],
+            )
         if app.readonly and op not in (
             "list",
             "open",
@@ -352,6 +410,8 @@ class Portal:
             "avatar",
             "diagnose",
             "read",
+            "inspect",
+            "local_media",
         ):
             raise PermissionError("Диагностика только для чтения")
         if op == "list":
@@ -360,10 +420,21 @@ class Portal:
                 raise PermissionError
             prefs = acc.preferences()
             dialogs = []
+            unavailable = []
             for cid in app.dialogs:
                 try:
                     self.check_scope(app, cid)
                     chat = await check_chat(app.api, cid)
+                except SponsoredChannel:
+                    unavailable.append(
+                        dict(
+                            chat=cid,
+                            **ApiError(
+                                "sponsored_channel", UNFINISHED["sponsored_channel"], 501
+                            ).payload(),
+                        )
+                    )
+                    continue
                 except PermissionError:
                     continue
                 title = chat.get("title") or str(cid)
@@ -372,6 +443,12 @@ class Portal:
                 dialogs.append(
                     dict(
                         id=cid,
+                        kind="private"
+                        if cid > 0
+                        else "channel"
+                        if chat["type"].get("is_channel")
+                        else "group",
+                        retained_allowed=cid in app.store.retained_chats,
                         title=prefs_row.get("title") or title,
                         original=title,
                         hidden=bool(prefs_row.get("hidden")) and not app.readonly,
@@ -379,6 +456,16 @@ class Portal:
                 )
             return dict(
                 dialogs=dialogs,
+                unavailable=unavailable,
+                account_id=uid,
+                developer_mode=developer,
+                accounts=[
+                    dict(account_id=k, name=(me.get("first_name") if k == uid else "Профиль"))
+                    for k, account in self.accounts.items()
+                    if not account.state()["blocked"]
+                ]
+                if developer
+                else [],
                 owner=uid,
                 actor=app.actor,
                 name=me.get("first_name", ""),
@@ -459,32 +546,80 @@ class Portal:
                     with admin.store.tx() as db:
                         notice(db, f"Тестовая покупка · {uid} · {p['stars']} XTR")
             return acc.summary()
+        if op in ("unhide_all", "forget_all"):
+            return await self.archive(app, p)
         if op == "retry":
             plan = self.jobs.load(app)
             if not plan:
                 raise ValueError("Нет плана")
             cid = plan["chat"]
         else:
+            if op not in {
+                "alias",
+                "plan",
+                "run",
+                "snapshot",
+                "clean",
+                "reset",
+                "forget",
+                "archives",
+                "copy",
+                "latest",
+                "avatar",
+                "preview",
+                "diagnose",
+                "react",
+                "open",
+                "read",
+                "history",
+                "watch",
+                "export",
+                "typing",
+                "prepare",
+                "confirm",
+                "cancel",
+                "link_media",
+                "local_media",
+                "inspect",
+            }:
+                unsupported(op)
             cid = p["chat"]
         self.check_scope(app, cid)
+        if op in ("link_media", "local_media"):
+            return await media_request(self, token, app, p)
+        if op == "inspect":
+            return await inspect_item(app, p, developer)
+        if op == "diagnose" and not developer:
+            raise PermissionError
+        if op in ("plan", "export") and p.get("split_bytes"):
+            unsupported("split_by_bytes")
         if op == "alias":
             acc.customize(cid, p["title"], p["hidden"])
             return {}
         if op in ("plan", "run", "retry"):
             if op == "plan":
                 app.plan = await make_plan(app, cid, p)
-                return {k: app.plan[k] for k in ("parts", "estimate", "page", "boundary")} | {
-                    "total": len(app.plan["ids"])
-                }
+                return {
+                    k: app.plan[k] for k in ("parts", "estimate", "page", "boundary", "oversized")
+                } | {"total": len(app.plan["ids"])}
             if op == "run":
                 plan = app.plan
                 if not plan or plan["chat"] != cid or time.time() - plan["created"] > 600:
                     raise ValueError
                 if plan.get("boundary") and p.get("accept_partial") is not True:
                     raise ValueError("Требуется подтверждение неполной истории")
-                lo = integer(p["first"], 1, plan["parts"])
-                hi = integer(p["last"], lo, plan["parts"])
-                plan = dict(plan, ids=plan["ids"][(lo - 1) * plan["page"] : hi * plan["page"]])
+                if p.get("part_range"):
+                    lo, hi = part_range(p["part_range"], plan["parts"])
+                else:
+                    lo = integer(p["first"], 1, plan["parts"])
+                    hi = integer(p["last"], lo, plan["parts"])
+                starts = plan["starts"] + [len(plan["ids"])]
+                plan = dict(
+                    plan,
+                    ids=plan["ids"][starts[lo - 1] : starts[hi]],
+                    page_starts=[plan["ids"][i] for i in starts[lo:hi]],
+                )
+                del plan["starts"]
                 app.plan = None
 
             def guard():
@@ -501,6 +636,9 @@ class Portal:
             return {}
         if op == "open" and app.readonly:
             await check_chat(app.api, cid)
+            app.inspected = None
+            app.visible.clear()
+            app.archived_ids.clear()
             app.opened = cid
             return await app.history(cid, {})
         if op == "export":
@@ -568,7 +706,23 @@ class Portal:
             if (
                 app.readonly
                 or not app.allow_send
-                or p["emoji"] not in ("👍", "❤️", "🔥", "😂", "👏", "👎")
+                or p["emoji"]
+                not in (
+                    "👍",
+                    "❤️",
+                    "🔥",
+                    "😂",
+                    "👏",
+                    "👎",
+                    "💯",
+                    "😍",
+                    "🤔",
+                    "😢",
+                    "🎉",
+                    "🤩",
+                    "🤝",
+                    "🙏",
+                )
             ):
                 raise PermissionError
             kw = dict(
@@ -633,13 +787,17 @@ class Portal:
         from .store import Store
 
         store = app.store
-        cid = p["chat"]
         op = p["action"]
+        if op == "unhide_all":
+            with store.tx() as db:
+                db.execute("UPDATE aliases SET hidden=0")
+            return {"ok": True}
+        cid = None if op == "forget_all" else p["chat"]
         if op == "reset":
             with store.tx() as db:
                 db.execute("DELETE FROM aliases")
             return {}
-        if op == "forget":
+        if op in ("forget", "forget_all"):
             if not p.get("confirm"):
                 app.challenge = (
                     cid,
@@ -661,10 +819,27 @@ class Portal:
             with store.tx() as db:
                 if store.quota(db)["generation"] != challenge[4]:
                     raise PermissionError
-                Store.purge_chat(db, cid)
-                db.execute("DELETE FROM aliases WHERE chat=?", (cid,))
+                if cid is None:
+                    db.execute("DELETE FROM heads")
+                    db.execute("DELETE FROM events")
+                    db.execute("DELETE FROM watch")
+                    db.execute("DELETE FROM aliases")
+                    db.execute("DELETE FROM alert_cycle")
+                    db.execute(
+                        "UPDATE profile SET generation=generation+1,used=0,blocked=0,warned=0"
+                    )
+                else:
+                    Store.purge_chat(db, cid)
+                    db.execute("DELETE FROM aliases WHERE chat=?", (cid,))
                 audit(db, app.actor, "privacy_delete", cid)
-            app.delivery.tickets.clear()
+            for view in list(self.views.values()):
+                if view.store is store:
+                    view.delivery.tickets.clear()
+                    view.cache.clear()
+                    view.plan = None
+                    view.inspected = None
+                    view.archived_ids.clear()
+                    view.search_page = None
             try:
                 store.compact()
             except (OSError, sqlite3.Error):

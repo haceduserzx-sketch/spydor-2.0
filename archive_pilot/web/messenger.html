@@ -26,28 +26,87 @@ textarea{width:100%;resize:vertical}#file{max-width:100%}dialog{width:min(92%,44
 dialog::backdrop{background:#0c192992}pre{font:inherit;max-height:45vh;overflow:auto}#back{display:none}#empty{margin:auto;color:var(--muted)}
 @media(max-width:720px){main{display:block}aside,section{height:100dvh}main:not(.open) section,main.open aside{display:none}
 #back{display:block}header,footer{padding:9px}button,select,input{font-size:14px;padding:9px}#feed{padding:10px}article{max-width:94%}}
+:root{--accent:#1165c4;--ink:#155fac;--active:#e1eeff;--indicator:#098364;--out:#dbf4eb;--bg:#edf3f9}
+@media(prefers-color-scheme:dark){:root{--ink:#8cc8ff;--active:#233e5d;--indicator:#6addbc;--bg:#0e1c2a;--out:#17483d}}
+body[data-theme=light]{--ink:#155fac;--active:#e1eeff;--indicator:#098364}
+body[data-theme=dark]{--ink:#8cc8ff;--active:#233e5d;--indicator:#6addbc}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
+button,select,label,input,textarea{-webkit-tap-highlight-color:transparent}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,.attach:focus-within{outline:2px solid var(--ink);outline-offset:2px}
+button:active{filter:brightness(.91)}
+aside{gap:12px;min-width:0}section,header,.line,.line>*,#compose,#sheet,#chats{min-width:0}
+.brand{display:flex;align-items:center;gap:10px;font-size:19px;letter-spacing:1.6px}
+.brand svg{background:var(--accent);border-radius:11px;width:34px;height:34px;padding:6px;color:white}
+.brand small{font-size:10px;font-weight:650;letter-spacing:1px;color:var(--ink);background:var(--active);border-radius:8px;padding:3px 7px}
+#account{font-weight:550;overflow-wrap:anywhere}
+#filter{border-radius:14px;min-height:44px;flex-shrink:0}
+#chats{display:flex;flex-direction:column;gap:3px}
+#chats button{display:flex;align-items:center;gap:12px;background:transparent;padding:10px;border-radius:16px;text-align:left}
+#chats button[aria-current=true]{background:var(--active);color:var(--ink)}
+.initials{display:grid;place-items:center;align-self:center;flex:none;width:44px;height:44px;color:white;font-size:16px;font-weight:650;letter-spacing:.3px;border-radius:50%}
+.chatInfo{display:grid;flex:1;min-width:0;gap:3px}
+.chatInfo strong{font-weight:625;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chatInfo small{font-weight:450;overflow-wrap:anywhere}
+.recording{color:var(--indicator);font-size:12px;font-weight:600;white-space:nowrap}
+.space{border-radius:17px;background:var(--soft);padding:13px;margin-top:auto;display:grid;gap:6px}
+.space progress{height:8px;display:block}.space p{font-size:14px;font-weight:550}
+#usage{text-align:right}#watch[aria-pressed=true]{color:var(--indicator)}
+#header button,#back,#find,#refresh{color:var(--ink);background:transparent}
+#header #watch,#header #archive{background:var(--soft)}
+#header #archive[aria-pressed=true]{background:var(--active)}
+#title{display:flex;align-items:center;gap:8px;overflow:hidden;white-space:nowrap}
+#title span{overflow:hidden;text-overflow:ellipsis}
+#feed{background:radial-gradient(ellipse at 70% 20%,#2da6d312,transparent 65%),var(--bg);overscroll-behavior:contain}
+#feed>*{flex-shrink:0}
+.day{align-self:center;border-radius:20px;padding:4px 11px;background:var(--panel);font-weight:550;margin:5px 0}
+article{min-width:0;overflow-wrap:anywhere;font-size:16px}
+article:has(input:checked){outline:2px solid var(--ink)}
+.meta{margin-top:5px}article .meta time{font-variant-numeric:tabular-nums}article .meta button{margin-left:auto;color:var(--ink)}
+article input{margin:0}#notice{overflow-wrap:anywhere}
+.composeLine{display:flex;align-items:end;gap:6px}
+#text{flex:1;min-height:44px;line-height:22px;max-height:120px;resize:none}
+.attach{position:relative;display:grid;place-items:center;border-radius:50%;width:44px;height:44px;color:var(--ink);cursor:pointer}
+.attach svg{width:24px;height:24px}#file{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%!important;height:100%;padding:0}
+#chosen{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+#attachment,#reply{margin-bottom:6px}#prepare{min-height:44px}
+#prepare svg{width:22px;height:22px;display:block}
+#confirm{max-height:90dvh}#confirm pre{white-space:pre-wrap;overflow-wrap:anywhere}
+@media(min-width:721px){main{grid-template-columns:320px minmax(0,1fr)}article{max-width:min(82%,650px)}}
+@media(max-width:720px){
+  body,main,aside,section{height:var(--visible-height,100dvh)}
+  aside,header,footer{padding-inline:max(12px,env(safe-area-inset-left)) max(12px,env(safe-area-inset-right))}
+  #header{gap:3px;padding-bottom:5px}
+  #header .line{flex-wrap:nowrap;gap:4px}
+  #header button{padding:7px;min-height:40px;white-space:nowrap}
+  #header .grow{min-width:0}#header #latest,#header #older{font-size:13px}
+  #header #query{font-size:16px;border-radius:14px;padding:8px 10px}
+  #feed{gap:7px}article{max-width:92%}.line #format{flex:1}
+  #selection{margin-bottom:6px}#text{max-height:23dvh}
+  #notice{max-height:14dvh;overflow:auto}
+  #attachment select{max-width:42%}
+}
 </style>
 <script defer src="/download.js"></script><script defer src="/messenger.js"></script>
 </head>
 <body>
 <main id="app">
 <aside>
-<h1>SPYDOR</h1>
+<h1 class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" aria-hidden="true"><path d="M19 5H8a3.5 3.5 0 0 0 0 7h8a3.5 3.5 0 0 1 0 7H5M15 2l4 3-4 3M9 16l-4 3 4 3"/></svg>SPYDOR <small>БЕТА</small></h1>
 <b id="account">Проверяем сессию…</b>
-<small>Тестовый клиент Telegram через TDLib. В подключённом диалоге видны статусы чтения и набора текста.</small>
-<input type="search" id="filter" placeholder="Найти чат" aria-label="Найти чат">
-<nav id="chats"></nav>
-<div><small>Постоянный архив</small><progress id="bar" value="0" max="100"></progress><p id="quota"></p></div>
-<small>Разовые выгрузки не расходуют квоту. Исчезающие сообщения не сохраняются.</small>
+<input type="search" id="filter" placeholder="Найти чат по названию или ID" aria-label="Найти чат" autocomplete="off">
+<nav id="chats" aria-label="Диалоги"></nav>
+<div class="space"><small>Постоянный архив</small><progress id="bar" aria-label="Заполнение архива" value="0" max="100"></progress><p id="quota"></p>
+<small>Разовые выгрузки не расходуют квоту. Исчезающие сообщения не сохраняются.</small></div>
+<small>Telegram через TDLib · В диалоге видны статусы чтения и набора текста.</small>
 </aside>
 <section>
 <header id="header" hidden>
-<div class="line"><button id="back">‹ Чаты</button><h2 class="grow" id="title"></h2><button id="watch"></button></div>
-<div class="line"><button id="archive">Архив</button><input class="grow" id="query" type="search" maxlength="200" aria-label="Поиск сообщений" placeholder="Поиск сообщений"><button id="find">Найти</button><button id="refresh" title="Обновить">↻</button></div>
-<div class="line"><button id="older">Ранее</button><button id="latest">В начало выдачи</button><small class="grow" id="usage"></small></div>
+<div class="line"><button id="back" aria-label="К чатам">‹ Чаты</button><h2 class="grow" id="title"></h2><button id="watch"></button></div>
+<div class="line"><button id="archive">Архив</button><input class="grow" id="query" type="search" maxlength="200" aria-label="Поиск сообщений" placeholder="Поиск в чате" autocomplete="off" enterkeyhint="search"><button id="find">Найти</button><button id="refresh" aria-label="Обновить" title="Обновить">↻</button></div>
+<div class="line"><button id="older">Ранее</button><button id="latest">К новым</button><small class="grow" id="usage"></small></div>
 </header>
 <div id="empty">Выберите диалог</div>
-<div id="feed" hidden></div>
+<div id="feed" role="region" aria-label="История" hidden></div>
 <div id="notice" role="status"></div>
 <footer id="tools" hidden>
 <div class="line" id="selection" hidden>
@@ -56,11 +115,15 @@ dialog::backdrop{background:#0c192992}pre{font:inherit;max-height:45vh;overflow:
 </div>
 <div id="compose" hidden>
 <button id="reply" hidden></button>
-<textarea id="text" rows="2" maxlength="4096" placeholder="Сообщение или подпись" aria-label="Текст"></textarea>
-<div class="line"><input id="file" class="grow" type="file" aria-label="Вложение">
+<div class="line" id="attachment" hidden><span id="chosen"></span>
 <select id="kind" aria-label="Тип вложения" hidden>
 <option value="document">Документ</option><option value="photo">Фото</option><option value="video">Видео</option><option value="round">Кружок</option><option value="voice">Голосовое</option><option value="audio">Аудио</option><option value="animation">GIF</option><option value="sticker">Стикер</option>
-</select><button id="prepare" class="primary">Проверить и отправить</button></div>
+</select><button id="clearFile" aria-label="Убрать вложение">×</button></div>
+<label id="clipPicker" hidden>Видео Live Photo · MP4 или MOV<input type="file" id="clip" style="width:100%" accept=".mp4,.mov,video/mp4,video/quicktime"></label>
+<div class="composeLine">
+<label class="attach"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20 11 11 20a6 6 0 0 1-8-9l9-8a4.2 4.2 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8"/></svg><input id="file" type="file" aria-label="Вложение"></label>
+<textarea id="text" rows="1" maxlength="4096" placeholder="Сообщение" aria-label="Текст"></textarea>
+<button id="prepare" title="Проверить и отправить" aria-label="Проверить и отправить" class="primary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" aria-hidden="true"><path d="m3 3 18 9-18 9 3-9-3-9ZM6 12h15"/></svg></button></div>
 </div>
 </footer>
 </section>

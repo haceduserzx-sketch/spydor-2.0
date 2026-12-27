@@ -49,7 +49,11 @@ class BetaStorage(unittest.TestCase):
 
         async def channel(method, **kw):
             if method == "getSupergroup":
-                return {"usernames": {"active_usernames": ["test"] if public else []}}
+                return {
+                    "id": 10,
+                    "status": {"@type": "chatMemberStatusMember"},
+                    "usernames": {"active_usernames": ["test"] if public else []},
+                }
             if method == "getChatSponsoredMessages":
                 return {"messages": []}
             value = await old(method, **kw)

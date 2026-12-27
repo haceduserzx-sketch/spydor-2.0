@@ -74,8 +74,14 @@ class TestClient(DemoChat):
             chat = await super().call(method, **kw)
             chat["photo"] = photo
             if kw["chat_id"] < 0:
-                chat["type"] = {"@type": "chatTypeSupergroup", "is_channel": False}
+                chat["type"] = {
+                    "@type": "chatTypeSupergroup",
+                    "is_channel": False,
+                    "supergroup_id": 10,
+                }
             return chat
+        if method == "getSupergroup":
+            return {"id": kw["supergroup_id"], "status": {"@type": "chatMemberStatusMember"}}
         if method in ("addMessageReaction", "removeMessageReaction"):
             self.reacts.append(method)
             return {}

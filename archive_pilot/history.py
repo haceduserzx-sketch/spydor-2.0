@@ -11,6 +11,10 @@ class ProtectedChat(PermissionError):
     """Положительно подтверждён запрет. Ошибка сети не является запретом."""
 
 
+class SponsoredChannel(PermissionError):
+    """Канал требует специального интерфейса показа рекламы."""
+
+
 @dataclass(frozen=True)
 class Message:
     chat: int
@@ -32,7 +36,29 @@ def allowed_chat(chat):
     )
 
 
+def active_member(status):
+    role = (status or {}).get("@type")
+    return role in ("chatMemberStatusMember", "chatMemberStatusAdministrator") or (
+        role == "chatMemberStatusCreator" and status.get("is_member") is True
+    )
+
+
+def restricted_basic_group(group):
+    return group.get("is_active") is not True or not active_member(group.get("status"))
+
+
+def restricted_supergroup(group):
+    return bool(
+        (group.get("usernames") or {}).get("active_usernames")
+        or group.get("restriction_info")
+        or group.get("has_location")
+        or not active_member(group.get("status"))
+    )
+
+
 async def check_chat(client, cid, *, linked=False):
+    if cid in getattr(client, "denied_chats", ()):
+        raise ProtectedChat("Отозван доступ к этому чату")
     try:
         chat = await client.call("getChat", chat_id=cid)
     except TelegramError as error:
@@ -53,13 +79,33 @@ async def check_chat(client, cid, *, linked=False):
     group_ok = cid in getattr(client, "approved_groups", ()) and (
         typ.get("@type") == "chatTypeBasicGroup" or typ.get("@type") == "chatTypeSupergroup"
     )
-    if group_ok and typ.get("is_channel"):
+    if group_ok and typ["@type"] == "chatTypeBasicGroup":
+        if not typ.get("basic_group_id"):
+            raise PermissionError("ID группы недоступен")
+        group = await client.call("getBasicGroup", basic_group_id=typ["basic_group_id"])
+        if group.get("id") != typ["basic_group_id"] or restricted_basic_group(group):
+            raise ProtectedChat("Нет членства в действующей группе")
+    elif group_ok:
+        if not typ.get("supergroup_id"):
+            raise PermissionError("ID супергруппы недоступен")
         group = await client.call("getSupergroup", supergroup_id=typ["supergroup_id"])
-        if (group.get("usernames") or {}).get("active_usernames") or group.get("restriction_info"):
-            raise PermissionError("Разрешены только закрытые тестовые каналы без ограничений")
-        sponsored = await client.call("getChatSponsoredMessages", chat_id=cid)
+        if group.get("id") != typ["supergroup_id"] or restricted_supergroup(group):
+            raise ProtectedChat("Разрешены только закрытые каналы и группы без ограничений")
+    if group_ok and typ.get("is_channel"):
+        if not typ.get("supergroup_id"):
+            raise PermissionError("ID канала недоступен")
+        # Кэш принадлежит только текущей сессии, проверка членства выполняется всегда.
+        if not hasattr(client, "sponsored_cache"):
+            client.sponsored_cache = {}
+        until, sponsored = client.sponsored_cache.get(cid, (0, None))
+        if sponsored is None or time.monotonic() >= until:
+            sponsored = await client.call("getChatSponsoredMessages", chat_id=cid)
+            client.sponsored_cache[cid] = (time.monotonic() + 300, sponsored)
         if sponsored.get("messages") != []:
-            raise PermissionError("Канал требует поддержки спонсорских сообщений")
+            # TODO Реализовать полный цикл показа и отчётности до допуска таких каналов.
+            raise SponsoredChannel("Канал требует поддержки спонсорских сообщений")
+    if cid in getattr(client, "denied_chats", ()):
+        raise ProtectedChat("Условия доступа изменились")
     if (
         (linked or group_ok)
         and chat["id"] == cid

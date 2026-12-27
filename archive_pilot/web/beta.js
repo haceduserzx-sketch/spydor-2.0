@@ -15,11 +15,25 @@ window.SpydorBeta = (() => {
     "#sheet .line{justify-content:space-between}#sheet pre{padding:12px;border-radius:12px;background:var(--soft);overflow-wrap:anywhere;white-space:pre-wrap}#sheet>div>*{min-width:0;overflow-wrap:anywhere}",
     ".betaTabs{display:flex;gap:6px;flex-wrap:wrap}.betaTabs button{flex:1}.betaTabs button,#sheet button{min-height:44px}",
     ".portrait{width:32px;height:32px;border-radius:50%;object-fit:cover}.preview{max-width:100%;max-height:44vh;border-radius:12px;display:block;margin:8px 0}",
-    "article a,#sheet a{color:inherit;text-decoration:underline}article .spoiler{background:var(--fg);color:transparent}article .spoiler:active{color:var(--fg);background:var(--soft)}",
+    "article a,#sheet a{color:inherit;text-decoration:underline}.spoiler{background:var(--fg);color:transparent}.spoiler:active{color:var(--fg);background:var(--soft)}",
     "article blockquote{margin:4px;padding-left:9px;border-left:3px solid var(--accent)}article pre{white-space:pre-wrap}",
     "article .line button{padding:7px;min-height:36px}.warn{color:var(--fg);border:1px solid #d87845;padding:10px;border-radius:12px}",
     "button,input,textarea,select{touch-action:manipulation}h2{overflow-wrap:anywhere}",
-    "@media(max-width:720px){input,textarea,select{font-size:16px}button{min-height:40px}#compose .line{display:flex}#file{width:120px}footer{max-height:40dvh;overflow:auto}#feed{min-height:100px}#sheet{margin:auto auto 0;border-radius:22px 22px 0 0;width:100vw}#header{max-height:37dvh;overflow:auto}}"
+    "#sideNotice:empty{display:none}#sideNotice{font-size:13px;color:var(--ink)}",
+    "#sheet{padding-top:0;overscroll-behavior:contain}#sheet>.sheetHead{position:sticky;top:0;background:var(--panel);padding:11px 0;display:flex;z-index:2;flex-wrap:nowrap}",
+    "#sheet>.sheetHead h2{flex:1}#sheet>.sheetHead button{color:var(--ink);background:transparent}",
+    "#sheet a{display:block;color:var(--ink);padding:10px 0}#sheet .rich a{display:inline;padding:0}",
+    "#sheet .primary{background:var(--accent);color:white}#sheet .hit{text-align:left;display:grid;gap:4px;padding:13px;overflow-wrap:anywhere}",
+    "#sheet .hit span{font-weight:400;white-space:pre-wrap;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}",
+    "#sheet .preview{margin:auto}#sheet audio{width:100%}#sheet .round{aspect-ratio:1;border-radius:50%;object-fit:cover}",
+    ".rich{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);border-radius:14px;padding:14px}",
+    ".restricted{font-size:13px;color:var(--muted)}article .badge{display:inline-block;font-size:13px;padding:4px 9px;border-radius:15px;background:var(--active);margin:3px 4px 0 0}",
+    "article .sender{font-size:13px;color:var(--ink);display:block;margin-bottom:3px}article .actions{gap:4px;margin-top:3px}",
+    "article .actions button{color:var(--ink)}article button.asset{background:var(--soft);padding:10px;border-radius:10px}",
+    "#accountSwitch{width:100%}#developer{display:grid;gap:5px;font-size:13px;color:var(--muted)}#developer select{color:var(--fg)}",
+    ".betaTabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.betaTabs button{font-size:14px}.betaTabs #globalSearch{grid-column:1/-1;color:var(--ink);background:var(--active)}",
+    "#sheet .emojiGrid{display:grid;grid-template-columns:repeat(5,1fr);gap:7px}#sheet .emojiGrid button{font-size:22px;padding:6px}#sheet .emojiGrid button[aria-pressed=true]{background:var(--active);outline:2px solid var(--ink)}",
+    "@media(max-width:720px){input,textarea,select{font-size:16px}button{min-height:40px}footer{max-height:38%;overflow:auto}#feed{min-height:64px}#sheet{max-width:100vw;max-height:min(90dvh,var(--visible-height,90dvh));margin:auto auto 0;border-radius:22px 22px 0 0;width:100vw}#header{max-height:39%;overflow:auto}}"
   ].join("\n");
   document.head.append(style);
   document.body.append(panel);
@@ -33,7 +47,10 @@ window.SpydorBeta = (() => {
   error.hidden=true;
   const content=node("div");
   const controls=node("div",null,"line");
+  controls.classList.add("sheetHead");
   const title=node("h2");
+  title.id="sheetTitle";
+  panel.setAttribute("aria-labelledby","sheetTitle");
   const btn=(label,fn,cls) => {
     const b=node("button",label,cls);
     b.type="button";
@@ -53,12 +70,24 @@ window.SpydorBeta = (() => {
   controls.append(title,btn("Закрыть",()=>panel.close()));
   panel.append(controls,error,content);
   let page=0,hidden=false;
+  const tgBack=()=>window.Telegram?.WebApp?.BackButton;
+  const back=()=>{
+    if(panel.open || el("app")?.classList.contains("open")) tgBack()?.show?.();
+    else tgBack()?.hide?.();
+  };
+  panel.addEventListener("close",()=>{
+    if(panel.open)return;
+    page++;
+    content.replaceChildren();
+    back();
+  });
   const sheet=(text,...children)=>{
     page++;
     title.textContent=text;
     error.hidden=true;
     content.replaceChildren(...children);
     if(!panel.open)panel.showModal();
+    back();
     panel.scrollTop=0;
     return page;
   };
@@ -91,18 +120,34 @@ window.SpydorBeta = (() => {
       headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:tg.initData})});
     if(!result.ok)throw Error("Не удалось подтвердить вход. Запустите Mini App заново.");
     tg.expand?.();
+    tgBack()?.onClick?.(()=>{
+      if(panel.open)panel.close();
+      else if(el("confirm")?.open)el("cancel").click();
+      else if(!working)el("back")?.click();
+    });
+    const fit=()=>{
+      const current=window.visualViewport;
+      if(current && current.scale===1)document.documentElement.style.setProperty("--visible-height",current.height+"px");
+    };
+    fit();
+    window.visualViewport?.addEventListener("resize",fit);
     setInterval(()=>{if(account)api("ping").catch(()=>{});},30000);
     document.addEventListener("visibilitychange",()=>{
       if(document.visibilityState==="visible"&&account)api("ping").catch(()=>{});
     });
   }
-  function upload(file,ext){
+  function upload(file,ext,primary){
     return new Promise((resolve,reject)=>{
       const x=new XMLHttpRequest();
       x.open("POST","/upload");
+      if(primary)x.setRequestHeader("X-Live-Upload",primary);
       x.setRequestHeader("X-Extension",/^[a-z0-9]{1,10}$/.test(ext)?ext:"bin");
       x.upload.onprogress=e=>{if(e.lengthComputable)report("Передано на сервер "+Math.round(100*e.loaded/e.total)+"%");};
-      x.onload=()=>resolve({ok:x.status===200,json:()=>JSON.parse(x.responseText)});
+      x.onload=()=>{
+        let body;
+        try{body=JSON.parse(x.responseText);}catch{body=null;}
+        resolve({ok:x.status===200&&Boolean(body),message:body?.message,json:()=>body});
+      };
       x.onerror=x.onabort=()=>reject(Error("Загрузка прервана до отправки"));
       x.send(file);
     });
@@ -121,7 +166,7 @@ window.SpydorBeta = (() => {
       node("small","Вне квоты на диске · ZIP "+mb(disk.zip_bytes)+" · временные файлы и кэш "+mb(disk.temporary_bytes)),
       btn("Выдача ZIP и подтверждение",deliveries,"primary"),
       node("p","Подписка "+(active?"до "+pretty(s.expires):"не активна")+". Скидка "+s.discount+"%."),
-      node("small","В закрытой бете доступны все функции. Тестовые XTR не списываются."),
+      node("small","Действует закрытый доступ. Тестовые XTR не списываются."),
       row(field("Тема",theme),btn("Применить",()=>setting("theme",theme.value))),
       btn(s.notify?"Выключить уведомления":"Включить уведомления",()=>setting("notify",!s.notify)),
       btn("Уведомления · "+inbox.filter(n=>!n.seen).length,async()=>{
@@ -145,16 +190,21 @@ window.SpydorBeta = (() => {
     content.append(btn("Выйти из Mini App",async()=>{await api("logout");lock();}));
   }
   function help(){
-    sheet("Справка",node("p","Закрытая бета Spydor использует Telegram API. Только согласованные тестовые чаты. Администратор может проверять сообщения и медиа, вход в диагностику фиксируется."),
+    sheet("Справка",node("p","Spydor использует Telegram API. Доступны только согласованные диалоги. В режиме разработчика администратор может сверять сообщения и медиа. Просмотры фиксируются."),
       node("p","Выберите диалог. Кнопка «В архив» включает запись новых разрешённых сообщений. «Архив» показывает доступные записи. Для разовой выгрузки отметьте строки или задайте даты в меню чата."),
+      node("p","Поиск по сообщениям работает в Telegram и в архиве. Сохранённые редакции доступны через «Версии». Для загрузки по ссылке откройте нужный канал или группу и выберите «Медиа по ссылке» в меню •••."),
       node("p","Проверьте получателя перед отправкой. Если результат неизвестен, сверьтесь с Telegram. Не повторяйте отправку вслепую."),
       node("p","У временных материалов нет сохранения. Копии экспорта содержат тестовые данные. Ссылки действуют только в текущем сеансе."));
   }
   async function admin(){
     const stats=await api("members");
     const target=select(Object.fromEntries(stats.members.map(m=>[m.id,String(m.id)])),account.owner);
-    sheet("Администрирование",node("p","Всего "+stats.members.length+" · подписки "+stats.active+" · заблокированы "+stats.blocked),
-      field("Профиль",target),btn("Открыть профиль",()=>switchTo(Number(target.value))));
+    sheet("Администрирование",node("p","Всего "+stats.members.length+" · подписки "+stats.active+" · заблокированы "+stats.blocked));
+    if(developer())content.append(field("Профиль",target),btn("Открыть профиль",()=>switchTo(Number(target.value))));
+    if(account.readonly){
+      content.append(node("p","Для управления участниками вернитесь в свой аккаунт."),btn("Мой аккаунт",()=>switchTo(account.actor)));
+      return;
+    }
     const checks=[];
     for(const m of stats.members){
       const check=input("checkbox");checks.push([m.id,check]);
@@ -178,28 +228,60 @@ window.SpydorBeta = (() => {
       sheet("Уведомление",node("p","Получателей — "+result.delivered));
     }));
   }
+  const developer=()=>account?.admin && account.developer_mode===true;
   async function switchTo(target){
-    await api("switch",{target});
+    if(!developer())throw Error("Режим разработчика выключен.");
+    if(target===account.owner){panel.close();return;}
+    await api("switch",{target,account_id:target});
     panel.close();
+    content.replaceChildren();
     chat=undefined;account=undefined;
+    hidden=false;archived=false;newest=true;query="";cursor=0;typingAt=0;
     el("app").classList.remove("open");
+    el("account").textContent="Переключение…";
+    el("betaMenu")?.remove();el("developer")?.remove();
+    el("quota").textContent="";el("bar").value=0;
     el("header").hidden=el("tools").hidden=el("feed").hidden=true;
     el("feed").replaceChildren();el("chats").replaceChildren();
     el("empty").hidden=false;
-    el("filter").value=""; el("title").textContent="";
+    el("filter").value=el("query").value=""; el("title").textContent="";
     clearDraft();selected.clear();resetTicket();report("");
-    account=await api("list");
-    ready();dialogs();quota(account.quota);
+    try {
+      account=await api("list");
+      if(account.owner!==target)lock();
+      ready();dialogs();quota(account.quota);
+    }catch{lock();}
   }
   function ready(){
     el("account").textContent=(account.readonly?"Диагностика · ":"")+account.name+" · "+account.owner;
     document.getElementById("betaMenu")?.remove();
     const tabs=node("div",null,"betaTabs");tabs.id="betaMenu";
     if(!account.readonly)tabs.append(btn("Профиль",profile));
-    tabs.append(btn("Справка",help),btn("Скрытые",()=>{hidden=!hidden;dialogs();}));
+    const toggle=btn("Скрытые",()=>{hidden=!hidden;toggle.textContent=hidden?"Скрыть снова":"Скрытые";dialogs();});
+    tabs.append(btn("Справка",help));
+    if(!account.readonly)tabs.append(toggle);
     if(account.admin)tabs.append(btn("Админ",admin));
     if(account.readonly)tabs.append(btn("Мой аккаунт",()=>switchTo(account.actor),"primary"));
+    const find=btn("Поиск по сообщениям",globalSearch);
+    find.id="globalSearch";
+    tabs.append(find);
     el("account").after(tabs);
+    if(!el("sideNotice")){
+      const notice=node("p");notice.id="sideNotice";notice.setAttribute("role","status");el("filter").before(notice);
+    }
+    if(account.unavailable?.length)report(account.unavailable.map(entry=>entry.chat+" · "+entry.message).join(" "));
+    if(developer()){
+      const selectBox=select(Object.fromEntries(account.accounts.map(a=>[a.account_id,(a.name||"Telegram")+" · "+a.account_id])),account.owner);
+      selectBox.id="accountSwitch";
+      selectBox.onchange=run(async()=>{
+        try{await switchTo(Number(selectBox.value));}
+        finally{if(account)selectBox.value=String(account.owner);}
+      });
+      const chooser=field("Активный аккаунт · разработчик",selectBox);
+      chooser.id="developer";
+      tabs.before(chooser);
+    }
+    back();
     el("watch").hidden=account.readonly;
     if(!account.readonly)api("profile").then(info=>{
       document.body.dataset.theme=info.state.theme;
@@ -207,31 +289,43 @@ window.SpydorBeta = (() => {
     }).catch(()=>{});
   }
   function opened(item){
+    back();
     document.getElementById("contextMenu")?.remove();
     const menu=btn("•••",()=>chatMenu(item));
     menu.id="contextMenu"; menu.setAttribute("aria-label","Меню чата");
     if(!account.readonly)el("title").after(menu);
-    const current=chat;
+    const current=chat,owner=account.owner;
     api("avatar").then(data=>{
-      if(current===chat&&data.url){
+      if(owner===account?.owner&&current===chat&&data.url){
         const img=node("img",null,"portrait");img.src=data.url;img.alt="";
         el("title").prepend(img);
       }
     }).catch(()=>{});
-    if(account.readonly)report("Диагностика · только чтение");
+    const policy=item.retained_allowed?"Для этого чата согласовано хранение разрешённых копий после удаления в Telegram.":"";
+    if(account.readonly || policy)report((account.readonly?"Диагностика · "+owner+" · только чтение. ":"")+policy);
   }
   async function chatMenu(item){
     const title=input("text",item.title);title.maxLength=70;
     const change=async hide=>{await api("alias",{title:title.value,hidden:hide});account=await api("list");dialogs();panel.close();
-      el("title").textContent=title.value||item.original;
+      item.title=title.value||item.original;item.hidden=hide;
+      el("title").replaceChildren(node("span",item.title));
       if(hide)el("app").classList.remove("open");};
-    sheet("Диалог "+item.id,field("Локальное имя",title),row(btn("Сохранить",()=>change(false)),btn(item.hidden?"Показать":"Скрыть",()=>change(!item.hidden))),
-      btn("Вернуть все имена и видимость",async()=>{await api("reset");account=await api("list");dialogs();panel.close();}),
+    sheet("Диалог "+item.id,node("small",item.retained_allowed?"Согласованные копии остаются в архиве после удаления в Telegram.":"После удаления в Telegram содержимое в архиве недоступно."),field("Локальное имя",title),row(btn("Сохранить",()=>change(false)),btn(item.hidden?"Показать":"Скрыть",()=>change(!item.hidden))),
+      btn("Показать все чаты, сохранить имена",async()=>{await api("unhide_all");account=await api("list");dialogs();panel.close();}),
+      btn("Вернуть все имена и видимость",async()=>{await api("reset");account=await api("list");dialogs();panel.close();el("title").textContent=item.original;}),
       btn("Экспорт по датам или выбору",planner,"primary"),btn("Состояние и повтор выгрузки",job),
+      Object.assign(btn("Медиа по ссылке",linkedMedia),{id:"linkMedia"}),btn("Выдача ZIP и подтверждение",deliveries),
       btn("Снимок всего архива",()=>snapshot()),btn("Ранее выданные копии",copies),btn("Удалить записи этого чата",async()=>{
         const res=await api("forget");
         sheet("Удаление данных",node("p","Удалить записи и прекратить наблюдение для "+item.original+"? Это отдельный запрос удаления без выгрузки. Сообщения в Telegram останутся."),
-          btn("Подтверждаю удаление",async()=>{quota(await api("forget",{confirm:res.challenge}));panel.close();await load();}));
+          btn("Подтверждаю удаление",async()=>{quota(await api("forget",{confirm:res.challenge}));account=await api("list");dialogs();panel.close();await load();}));
+      }),btn("Сбросить весь активный архив",async()=>{
+        const res=await api("forget_all");
+        sheet("Удаление архива",node("p","Все локальные записи, вложения, настройки чатов и наблюдение аккаунта "+account.owner+" будут удалены без выгрузки. Сообщения Telegram и готовые ZIP останутся.","warn"),
+          btn("Сохранить данные",()=>panel.close()),btn("Удалить весь активный архив",async()=>{
+            quota(await api("forget_all",{confirm:res.challenge}));
+            account=await api("list");dialogs();panel.close();el("title").textContent=item.original;await load();
+          }));
       }));
   }
   async function deliveries(){
@@ -300,10 +394,13 @@ window.SpydorBeta = (() => {
       row(preview,node("span","Добавить превью M4A и GIF")),
       btn("Рассчитать",async()=>{
         const plan=await api("plan",{ids:[...selected],start:start.value,end:end.value,filter:filter.value,format:format.value,page:Number(count.value),convert:preview.checked});
-        const first=input("number",1),last=input("number",plan.parts);
+        const first=input("number",1),last=input("number",plan.parts),range=input("text");
+        range.placeholder="2–5, 2-, -5 или все";
+        range.oninput=()=>{first.disabled=last.disabled=Boolean(range.value.trim());};
         sheet("План выгрузки",node("p",plan.total+" сообщений · "+plan.parts+" частей · оценка "+mb(plan.estimate)),
-          field("Первая часть",first),field("Последняя часть",last),
-          btn(plan.boundary?"Выгрузить найденное":"Выгрузить",async()=>{await api("run",{first:Number(first.value),last:Number(last.value),accept_partial:plan.boundary});await job();},"primary"));
+          node("small","Части по числу сообщений и весу около 45 МБ. Крупных одиночных сообщений — "+plan.oversized+". Выбранные части войдут в один ZIP."),
+          row(field("Первая часть",first),field("Последняя часть",last)),field("Или диапазон",range),
+          btn(plan.boundary?"Выгрузить найденное":"Выгрузить",async()=>{await api("run",{first:Number(first.value),last:Number(last.value),part_range:range.value.trim(),accept_partial:plan.boundary});await job();},"primary"));
         if(plan.boundary)content.prepend(node("p","Telegram повторил границу истории. Полнота диапазона не подтверждена.","warn"));
       },"primary"));
   }
@@ -320,8 +417,14 @@ window.SpydorBeta = (() => {
     if(state.retry)content.append(btn("Собрать заново",async()=>{await api("retry");await job();}));
     if(state.file)content.append(link(state.file),node("p","Пропущено "+state.skipped+" · недоступно "+state.missing));
   }
-  function message(article,r,body,box){
-    if(account.readonly)box.remove();
+  const mediaNames={
+    messageText:"Сообщение",messagePhoto:"Фото",messageVideo:"Видео",messageVideoNote:"Кружок",
+    messageVoiceNote:"Голосовое",messageAudio:"Аудио",messageDocument:"Документ",
+    messageAnimation:"GIF",messageSticker:"Стикер"
+  };
+  const mediaLabel=kind=>mediaNames[kind]||"Вложение";
+  const retainedLabel="Удалено в Telegram · архивная копия";
+  function displayText(body,r){
     if(r.html){
       // HTML уже экранирован рендерером Spydor. В браузере сохраняем только форматирование.
       const doc=new DOMParser().parseFromString(r.html,"text/html");
@@ -336,42 +439,170 @@ window.SpydorBeta = (() => {
       }
       body.replaceChildren(...doc.body.childNodes);
     }
+    else body.textContent=r.text||"";
+    return body;
+  }
+  function globalSearch(){
+    const box=input("search");box.id="searchText";box.maxLength=200;
+    box.placeholder="Текст сообщения или подпись";
+    const source=select({telegram:"Telegram",archive:"Архив"});
+    source.id="searchSource";
+    const all=input("checkbox");
+    all.id="allAccounts";
+    const submit=btn("Искать",async()=>{
+      const term=box.value.trim();
+      if(!term)throw Error("Введите текст запроса.");
+      await results({query:term,source:source.value,all:developer()&&all.checked});
+    },"primary");
+    box.onkeydown=e=>{if(e.key==="Enter")submit.click();};
+    sheet("Поиск по сообщениям",field("Запрос",box),field("Искать в",source));
+    if(developer())content.append(row(all,node("span","Все согласованные аккаунты")));
+    content.append(node("small","Активный аккаунт · "+account.owner),submit);
+    box.focus();
+  }
+  async function results(params,offset=0){
+    const id=page;
+    const data=await api("search_all",{...params,offset});
+    if(!panel.open || id!==page)return;
+    const surface=params.source==="archive"?"Архив":"Telegram";
+    sheet("Результаты",node("b",surface+" · «"+params.query+"»"),btn("Изменить запрос",globalSearch));
+    if(!data.groups.length)content.append(node("p","Нет результатов."));
+    for(const group of data.groups){
+      content.append(node("h3",(group.name||"Аккаунт")+" · "+group.account_id));
+      if(group.status==="unavailable"){
+        content.append(node("p","Сессия недоступна."));
+        continue;
+      }
+      if(group.status==="partial")content.append(node("small","Показана только доступная часть результатов."));
+      if(!group.hits.length)content.append(node("small","Нет совпадений."));
+      for(const hit of group.hits){
+        const change=group.account_id!==account.owner;
+        const card=btn("",async()=>{
+          if(change)await switchTo(group.account_id);
+          await inspect(hit.chat,hit.mid,0,()=>results(params,0));
+        },"hit");
+        card.append(node("b",hit.title+" · "+pretty(hit.date)),node("span",hit.text||mediaLabel(hit.kind)));
+        if(hit.retained)card.append(node("small",retainedLabel));
+        if(change)card.append(node("small","Открыть в аккаунте "+group.account_id+" →"));
+        content.append(card);
+        if(developer()&&hit.comparison){
+          const audit=node("details");
+          const shown=displayText(node("div",null,"rich"),hit);
+          audit.append(node("summary","Сверить отображение"),shown);
+          content.append(audit);
+          comparison(hit.comparison,shown,audit);
+        }
+      }
+    }
+    if(data.more)content.append(btn("Следующие результаты",()=>results(params,data.next)));
+    if(offset)content.append(btn("В начало",()=>results(params)));
+  }
+  function comparison(data,shown,parent=content){
+    parent.append(node("b","Поля TDLib"),node("pre",JSON.stringify(data.source,null,2)),
+      node("b","После обработки"),node("pre",JSON.stringify(data.processed,null,2)),
+      node("b","HTML"),node("pre",data.rendered),node("b","На экране"),node("pre",shown.innerText));
+  }
+  async function inspect(cid,mid,offset=0,returnTo=null){
+    const data=await api("inspect",{chat:cid,mid,offset});
+    const card=displayText(node("div",null,"rich"),data.current);
+    sheet("История редактирования",node("small","Аккаунт "+account.owner+" · чат "+cid+" · № "+mid));
+    if(returnTo)content.append(btn("К результатам",returnTo));
+    if(data.status==="changed")content.append(node("p","Источник изменился с момента сохранения.","warn"));
+    content.append(node("b",data.retained?retainedLabel:"Текущая версия"),node("small",mediaLabel(data.current.kind)+" · "+pretty(data.current.date)),card);
+    if(data.local)content.append(btn("Открыть из архива",()=>material("local_media",{chat:cid,mid})));
+    if(data.live_local)content.append(btn("Видео Live Photo из архива",()=>material("local_media",{chat:cid,mid,live:true})));
+    if(!data.versions.length)content.append(node("p","Ранее сохранённых редакций нет."));
+    for(const version of data.versions){
+      content.append(node("small",pretty(version.date)+" · "+mediaLabel(version.kind)),displayText(node("div",null,"rich"),version));
+    }
+    if(data.more)content.append(btn("Ещё версии",()=>inspect(cid,mid,data.next,returnTo)));
+    if(offset)content.append(btn("В начало истории",()=>inspect(cid,mid,0,returnTo)));
+    if(developer()&&!data.retained&&data.comparison)comparison(data.comparison,card);
+  }
+  function linkedMedia(){
+    const value=input("url");
+    value.placeholder="https://t.me/c/…/…";value.maxLength=2048;
+    value.autocomplete="off";value.spellcheck=false;value.id="mediaUrl";
+    sheet("Медиа по ссылке",node("p","Вставьте ссылку на сообщение из открытого чата. Доступ проверит активная сессия "+account.owner+"."),
+      field("Ссылка Telegram",value),node("small","Временный кэш ограничен свободным объёмом профиля. Защищённые и исчезающие файлы недоступны."),
+      btn("Проверить и загрузить",()=>material("link_media",{url:value.value.trim()}),"primary"));
+  }
+  function mediaView(file,kind){
+    const url=link(file).href;
+    const ext=file.file_name.split(".").pop().toLowerCase();
+    const type=["jpg","jpeg","png","webp","gif"].includes(ext)?"img":
+      ["mp4","mov","webm"].includes(ext)?"video":
+      ["ogg","oga","opus","flac","aac","wav","m4a","mp3"].includes(ext)?"audio":null;
+    if(!type)return node("p","Для этого формата нет встроенного просмотра.");
+    const media=node(type,null,"preview");
+    if(kind==="messageVideoNote")media.classList.add("round");
+    if(type==="img")media.alt=mediaLabel(kind);
+    else {media.controls=true;media.playsInline=true;media.preload="metadata";}
+    media.onerror=()=>media.replaceWith(node("p","Не удалось воспроизвести. Проверьте формат и срок ссылки.","warn"));
+    media.src=url;
+    return media;
+  }
+  async function material(action,params){
+    const tag=page;
+    const data=await api(action,{...params,preview:true});
+    if(tag!==page)return;
+    const label=params.live?"Видео Live Photo":mediaLabel(data.kind);
+    sheet(label,node("small",(data.source==="archive"?"Оригинал в архиве":"Временный кэш")+" · "+mb(data.size)),
+      mediaView(data.preview||data.file,params.live?"messageVideo":data.kind));
+    if(!account.readonly)content.append(link(data.file,"Скачать оригинал"));
+    if(data.live_available&&!params.live)content.append(btn("Видео Live Photo",()=>material(action,{...params,live:true})));
+    content.append(node("small","Ссылка действует "+Math.floor(data.expires_in/60)+" мин. SHA-256"),node("pre",data.sha256));
+    if(action==="link_media")content.append(btn("Другая ссылка",linkedMedia));
+  }
+  function reactions(mid){
+    let chosen="👍";
+    const grid=node("div",null,"emojiGrid");
+    for(const emoji of ["👍","❤️","🔥","😂","👏","👎","💯","😍","🤔","😢","🎉","🤩","🤝","🙏"]){
+      const option=btn(emoji,()=>{
+        chosen=emoji;
+        for(const target of grid.children)target.setAttribute("aria-pressed",String(target===option));
+      });
+      option.setAttribute("aria-pressed",String(emoji===chosen));
+      grid.append(option);
+    }
+    const send=async remove=>{await api("react",{mid,emoji:chosen,remove});panel.close();await load();};
+    sheet("Реакция",grid,row(btn("Добавить",()=>send(false),"primary"),btn("Снять",()=>send(true))));
+  }
+  function message(article,r,body,box){
+    if(account.readonly||r.retained)box.remove();
+    displayText(body,r);
+    if(!body.childNodes.length)body.remove();
     if(r.reply)article.prepend(node("small","↪ "+r.reply+" "));
     if(r.forward)article.prepend(node("small","От "+r.forward.name+" "));
-    if(!r.out)article.prepend(node("small",String(r.sender)+" "));
-    const badges=Object.entries(r.reactions||{}).map(([k,v])=>k+" "+v).join("  ");
-    if(badges)article.append(node("p",badges));
+    if(!r.out)article.prepend(node("b",String(r.sender),"sender"));
+    if(r.retained)article.prepend(node("small",retainedLabel));
+    for(const [key,count] of Object.entries(r.reactions||{}))article.append(node("span",key+" "+count,"badge"));
     if(r.edited)article.append(node("small","Изменено "+pretty(r.edited)));
-    const buttons=node("div",null,"line");article.append(buttons);
+    const buttons=node("div",null,"line actions");article.append(buttons);
     const preview=async live=>{
-      const data=await api("preview",{mid:r.id,live});
-      const ext=data.file_name.split(".").pop();
-      const type=["jpg","webp","gif"].includes(ext)?"img":["mp4","mov","webm"].includes(ext)?"video":["ogg","m4a","mp3"].includes(ext)?"audio":null;
-      if(!type){article.append(link(data,"Открыть файл"));return;}
-      const media=node(type,null,"preview");
-      media.controls=true;media.playsInline=true;media.src=data.url;
-      media.onplay=()=>{media.dataset.playing="yes";};
-      media.onpause=()=>{delete media.dataset.playing;};
-      article.append(media);
+      const file=await api("preview",{mid:r.id,live});
+      sheet(live?"Видео Live Photo":mediaLabel(r.kind),mediaView(file,live?"messageVideo":r.kind));
+      if(!account.readonly)content.append(link(file,"Скачать этот файл"));
     };
-    if(r.kind!=="messageText")buttons.append(btn("Открыть "+r.kind.slice(7),()=>preview(false)));
-    if(r.live)buttons.append(btn("Live Photo",()=>preview(true)));
-    if(!r.out)buttons.append(btn("Аватар",async()=>{
+    if(r.kind!=="messageText"){
+      if(!r.retained)buttons.append(btn(mediaLabel(r.kind),()=>preview(false),"asset"));
+      if(r.live&&!r.retained)buttons.append(btn("Live Photo",()=>preview(true)));
+      if(r.local)buttons.append(btn("Из архива · "+mediaLabel(r.kind),()=>material("local_media",{mid:r.id}),"asset"));
+      if(r.live_local)buttons.append(btn("Видео из архива",()=>material("local_media",{mid:r.id,live:true})));
+      if(r.retained&&!r.local)buttons.append(node("small","Оригинал не сохранён"));
+    }
+    if(r.edited || r.versions>1 || archived || r.retained)buttons.append(btn("Версии",()=>inspect(chat,r.id)));
+    if(!r.out&&!r.retained&&r.sender>0)buttons.append(btn("Аватар",async()=>{
       const result=await api("avatar",{mid:r.id});
       if(!result.url)return report("Аватар недоступен");
       const image=node("img",null,"portrait");image.src=result.url;article.prepend(image);
     }));
-    if(account.send&&!archived)buttons.append(btn("Реакция",()=>{
-      const choice=select(Object.fromEntries(["👍","❤️","🔥","😂","👏","👎"].map(e=>[e,e])));
-      const send=async remove=>{await api("react",{mid:r.id,emoji:choice.value,remove});panel.close();await load();};
-      sheet("Реакция",choice,row(btn("Добавить",()=>send(false)),btn("Снять",()=>send(true))));
-    }));
-    if(account.admin)buttons.append(btn("Сверить",async()=>{
+    if(account.send&&!archived&&!r.retained)buttons.append(btn("Реакция",()=>reactions(r.id)));
+    if(developer()&&!r.retained)buttons.append(btn("Сверить",async()=>{
       const data=await api("diagnose",{mid:r.id});
-      sheet("Диагностика "+r.id,node("b","Поля TDLib"),node("pre",JSON.stringify(data.source,null,2)),
-        node("b","После обработки"),node("pre",JSON.stringify(data.processed,null,2)),
-        node("b","HTML"),node("pre",data.rendered),node("b","На экране"),node("pre",body.innerText));
+      sheet("Диагностика "+r.id,node("small","Аккаунт "+account.owner+" · чат "+chat));
+      comparison(data,body);
     }));
   }
-  return {login,lock,ready,opened,message,upload,get showHidden(){return hidden;}};
+  return {login,lock,ready,opened,message,upload,back,get showHidden(){return hidden;}};
 })();

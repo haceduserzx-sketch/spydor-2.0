@@ -3,12 +3,14 @@
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from .accounts import integer
+from .errors import ApiError
 from .export import one_off
 from .history import check_chat, normalize, pages
 from .media import attachment, permitted, stage
@@ -39,6 +41,38 @@ async def avatar(client, store, sender, base):
 
 def day(value):
     return int(datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+
+
+def part_range(text, total):
+    if not isinstance(text, str) or len(text) > 80:
+        raise ApiError("part_range", "Проверьте диапазон частей.")
+    value = text.strip().lower().replace("–", "-").replace("—", "-").replace("..", "-")
+    if value in ("все", "всё", "all", "*"):
+        return 1, total
+    value = re.sub(r"^(с|от|части?|№)\s*", "", value)
+    value = re.sub(r"\s*(по|до)\s*", "-", value)
+    if value.isdecimal():
+        a = b = int(value)
+    else:
+        match = re.fullmatch(r"(\d*)\s*(?:-|\s+)\s*(\d*)", value)
+        if not match or not any(match.groups()):
+            raise ApiError("part_range", "Укажите часть или диапазон, например 2–5.")
+        a, b = int(match[1] or 1), int(match[2] or total)
+    if not 1 <= min(a, b) <= max(a, b) <= total:
+        raise ApiError("part_range", f"Доступны части с 1 по {total}.")
+    return min(a, b), max(a, b)
+
+
+def boundaries(weights, limit, target=45_000_000):
+    # Индексы начала частей, а не копии сообщений. Оригинал целиком входит в одну часть.
+    starts = []
+    weight = 0
+    for i, size in enumerate(weights):
+        if not starts or i - starts[-1] >= limit or weight + size > target:
+            starts.append(i)
+            weight = 0
+        weight += size
+    return starts
 
 
 async def make_plan(app, cid, p):
@@ -112,12 +146,16 @@ async def make_plan(app, cid, p):
     if not chosen:
         raise ValueError("Нет доступных сообщений")
     ids = sorted(chosen)
-    parts = (len(ids) + limit - 1) // limit
+    target = 45_000_000
+    starts = boundaries([chosen[mid] for mid in ids], limit, target)
+    parts = len(starts)
     estimate = sum(chosen.values()) + (1_500_000 * parts if mode in ("both", "html") else 0)
     return dict(
         chat=cid,
         ids=ids,
         parts=parts,
+        starts=starts,
+        oversized=sum(weight > target for weight in chosen.values()),
         estimate=estimate,
         boundary=boundary,
         page=limit,
@@ -190,6 +228,7 @@ class Jobs:
 
         class Options:
             page_size = plan["page"]
+            page_starts = plan.get("page_starts", [])
             convert = plan["convert"]
             boundary = plan.get("boundary", False)
 

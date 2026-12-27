@@ -5,6 +5,10 @@ from decimal import Decimal
 from pathlib import Path
 
 
+class DiskReserveError(OSError):
+    """Запись нарушила бы резерв свободного места."""
+
+
 def gb(value):
     amount = Decimal(str(value)) * 10**9
     if not amount.is_finite() or not 0 < amount < 2**60 or amount != int(amount):
@@ -58,4 +62,4 @@ class Plan:
 
     def space(self, path, need=0):
         if shutil.disk_usage(path).free < self.reserve + self.shared_margin + need:
-            raise OSError("Исчерпан безопасный запас диска")
+            raise DiskReserveError("Исчерпан безопасный запас диска")

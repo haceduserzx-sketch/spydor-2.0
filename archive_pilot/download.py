@@ -14,6 +14,11 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 from threading import Thread
 
+from .config import DiskReserveError
+from .errors import UNFINISHED, ApiError
+from .history import ProtectedChat, SponsoredChannel
+from .td import TelegramError
+
 
 class Delivery:
     def __init__(self, owner, folder):
@@ -21,6 +26,7 @@ class Delivery:
         self.folder = Path(folder).resolve()
         self.tickets = {}
         self.vault = None
+        self.media = None
         self.access = secrets.token_urlsafe(32)
         self.origin = None
 
@@ -29,7 +35,7 @@ class Delivery:
         if (
             owner != self.owner
             or path.is_symlink()
-            or path.resolve().parent not in (self.folder, self.vault)
+            or path.resolve().parent not in (self.folder, self.vault, self.media)
         ):
             raise PermissionError("Источник не принадлежит текущей выдаче")
         if not re.fullmatch(r"[a-zA-Z0-9_-]+\.[a-zA-Z0-9]+", path.name) or not path.is_file():
@@ -99,46 +105,88 @@ def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, po
             return cookie.value if cookie else ""
 
         def beta_post(self):
+            def reject(status, code, message):
+                payload = ApiError(code, message, status).payload()
+                return self.reply(status, json.dumps(payload).encode(), "application/json")
+
             if self.headers.get("Origin") != delivery.origin or self.path not in (
                 "/session",
                 "/select",
                 "/upload",
             ):
-                return self.reply(403)
+                return reject(403, "invalid_origin", "Проверьте адрес Mini App.")
             if (
                 self.headers.get("Transfer-Encoding")
                 or len(self.headers.get_all("Content-Length", [])) != 1
             ):
-                return self.reply(400)
+                return reject(400, "invalid_length", "Требуется размер запроса.")
             try:
                 size = int(self.headers["Content-Length"])
                 cookie = None
                 if self.path == "/upload":
                     result = portal.upload(
-                        self.session(), self.rfile, size, self.headers.get("X-Extension", "")
+                        self.session(),
+                        self.rfile,
+                        size,
+                        self.headers.get("X-Extension", ""),
+                        self.headers.get("X-Live-Upload"),
                     )
                 else:
                     if not 0 < size <= 65536:
-                        return self.reply(413)
+                        return reject(413, "request_size", "Недопустимый размер запроса.")
                     data = json.loads(self.rfile.read(size))
                     if not isinstance(data, dict):
-                        return self.reply(400)
+                        return reject(400, "invalid_request", "Ожидается объект JSON.")
                     if self.path == "/session":
                         cookie = portal.login(data["initData"])
                         result = {"ok": True}
                     else:
                         result = portal.request(self.session(), data)
                 return self.reply(200, json.dumps(result).encode(), "application/json", cookie)
+            except ApiError as exc:
+                return reject(exc.status, exc.code, exc.message)
+            except SponsoredChannel:
+                return reject(501, "sponsored_channel", UNFINISHED["sponsored_channel"])
+            except ProtectedChat:
+                return reject(
+                    403, "protected_chat", "Защита чата или условия доступа исключают это действие."
+                )
             except PermissionError:
                 try:
                     portal.current(self.session())
                 except PermissionError:
-                    return self.reply(401)
-                return self.reply(403)
+                    return reject(401, "session_expired", "Откройте Mini App заново.")
+                return reject(403, "access_denied", "Для текущего аккаунта действие недоступно.")
+            except TelegramError as exc:
+                if exc.code == 429 or exc.delay:
+                    return reject(
+                        429, "telegram_rate_limit", "Подождите перед повторным запросом в Telegram."
+                    )
+                if exc.code in (400, 403, 404):
+                    return reject(
+                        403,
+                        "telegram_denied",
+                        "Telegram не разрешил действие или материал недоступен.",
+                    )
+                return reject(502, "telegram_failed", "Не удалось получить подтверждение Telegram.")
             except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
-                return self.reply(400)
+                return reject(
+                    400, "invalid_request", "Проверьте параметры, формат и срок операции."
+                )
+            except TimeoutError:
+                return reject(
+                    504, "timeout", "Время ожидания истекло. Проверьте результат перед повтором."
+                )
+            except FileNotFoundError:
+                return reject(404, "missing_file", "Файл уже недоступен.")
+            except DiskReserveError:
+                return reject(
+                    507, "disk_reserve", "Для операции недостаточно места сверх резерва диска."
+                )
             except (sqlite3.Error, RuntimeError, OSError):
-                return self.reply(503)
+                return reject(
+                    503, "service_unavailable", "Хранилище или сессия временно недоступны."
+                )
 
         def do_POST(self):
             if portal:

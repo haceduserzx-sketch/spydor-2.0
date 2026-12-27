@@ -2,17 +2,20 @@
 
 import asyncio
 import json
+import os
 import secrets
 import time
 
 from .download import Delivery, serve
-from .export import one_off
-from .history import check_chat, disappearing, normalize
+from .errors import ApiError
+from .export import one_off, verify
+from .history import Message, check_chat, disappearing, normalize
+from .journal import archived_page, enrich, fields, retained
 from .local import scratch
-from .media import SAFE_SUFFIXES, permitted
+from .media import FIELDS, SAFE_SUFFIXES, permitted
 from .picker import original
 from .presentation import display
-from .storage import Directory
+from .storage import Directory, fingerprint
 from .td import TelegramError
 
 TYPES = {
@@ -27,10 +30,18 @@ TYPES = {
 }
 
 
-def outgoing(text, path=None, kind="document"):
+def outgoing(text, path=None, kind="document", *, live=None):
     if not isinstance(text, str) or len(text) > (1024 if path else 4096):
         raise ValueError("Проверьте длину текста")
     formatted = {"@type": "formattedText", "text": text, "entities": []}
+    if kind == "live_photo":
+        if not path or not live or live.suffix not in (".mp4", ".mov"):
+            raise ApiError("live_pair", "Выберите фотографию и её видео MP4 или MOV.")
+        message = outgoing(text, path, "photo")
+        message["photo"]["video"] = {"@type": "inputFileLocal", "path": str(live)}
+        return message
+    if live:
+        raise ApiError("live_pair", "Вторая часть допустима только для Live Photo.")
     if not path:
         if not text.strip():
             raise ValueError("Пустое сообщение")
@@ -59,17 +70,37 @@ class Messenger:
         self.allow_send = allow_send
         self.opened = None
         self.visible = set()
+        self.archived_ids = set()
+        self.inspected = None
         self.pending = None
         self.file = None
+        self.clip = None
+        self.upload_until = 0
         self.uncertain = False
         self.readonly = False
 
-    def upload(self, stream, size, ext):
+    def upload(self, stream, size, ext, primary=None):
         if not self.allow_send or self.uncertain or self.opened is None or self.pending:
             raise PermissionError
-        if not 0 < size <= 500_000_000:
-            raise ValueError("Максимум 500 МБ в тестовом интерфейсе")
-        self.discard()
+        if primary is not None:
+            if (
+                not self.file
+                or self.clip
+                or self.file[0] != primary
+                or self.upload_until <= time.monotonic()
+            ):
+                raise ApiError("live_pair", "Сначала загрузите фотографию в этом чате.", 409)
+            if self.file[1].suffix not in (".jpg", ".jpeg", ".png") or ext.lower() not in (
+                "mp4",
+                "mov",
+            ):
+                raise ApiError(
+                    "live_format", "Для Live Photo нужны JPEG или PNG и видео MP4 или MOV."
+                )
+        if not 0 < size <= 500_000_000 - (self.file[1].stat().st_size if primary else 0):
+            raise ApiError("upload_size", "Размер вложения должен быть от 1 байта до 500 МБ.", 413)
+        if primary is None:
+            self.discard()
         ext = ext.lower() if ext.lower() in SAFE_SUFFIXES else "bin"
         token = secrets.token_urlsafe(24)
         path = self.dest.root / ("upload-" + token + "." + ext)
@@ -86,7 +117,11 @@ class Messenger:
         except BaseException:
             path.unlink(missing_ok=True)
             raise
-        self.file = (token, path)
+        if primary is None:
+            self.file = (token, path)
+        else:
+            self.clip = (token, path)
+        self.upload_until = time.monotonic() + 600
         return {"upload": token}
 
     def discard(self):
@@ -94,6 +129,9 @@ class Messenger:
         if self.file and not self.uncertain:
             self.file[1].unlink(missing_ok=True)
             self.file = None
+        if self.clip and not self.uncertain:
+            self.clip[1].unlink(missing_ok=True)
+            self.clip = None
 
     def status(self):
         q = self.store.status()
@@ -123,6 +161,8 @@ class Messenger:
             return {}
         await check_chat(self.api, cid)
         if action == "open":
+            self.inspected = None
+            self.archived_ids.clear()
             if self.opened != cid:
                 self.discard()
                 if self.opened is not None:
@@ -181,7 +221,20 @@ class Messenger:
                         path.unlink()
                     raise ValueError("Нет файлов")
                 if len(ids) == 1:
+                    packed = path
                     path = original(path, self.store.plan)
+                    if path == packed and hasattr(self, "vault"):
+                        # Live Photo содержит два оригинала. Бета оставляет их в одном управляемом ZIP.
+                        with path.open("rb") as stream:
+                            digest, size = fingerprint(stream)
+                        meta = verify(destination, path.name, (digest, size))
+                        if meta["owner"] != self.store.owner or meta["chat"] != cid:
+                            raise PermissionError
+                        target = self.vault.path(path.name)
+                        with self.store.tx() as db:
+                            self.vault.register(db, path.name, digest, size, [cid])
+                            os.replace(path, target)
+                        path = target
             return {
                 "file": self.delivery.issue(self.store.owner, path),
                 "skipped": result["skipped"],
@@ -198,8 +251,16 @@ class Messenger:
                 raise PermissionError
             if (self.file[0] if self.file else None) != p.get("upload"):
                 raise PermissionError
+            if (self.clip[0] if self.clip else None) != p.get("live_upload"):
+                raise PermissionError
+            if self.file and self.upload_until <= time.monotonic():
+                self.discard()
+                raise ApiError("upload_expired", "Загрузите вложение заново.", 409)
             content = outgoing(
-                p["text"], self.file[1] if self.file else None, p.get("kind", "document")
+                p["text"],
+                self.file[1] if self.file else None,
+                p.get("kind", "document"),
+                live=self.clip[1] if self.clip else None,
             )
             token = secrets.token_urlsafe(32)
             self.pending = (token, time.monotonic() + 60, cid, reply, content)
@@ -210,7 +271,7 @@ class Messenger:
                 "reply": reply,
                 "text": p["text"],
                 "type": content["@type"],
-                "bytes": self.file[1].stat().st_size if self.file else 0,
+                "bytes": sum(item[1].stat().st_size for item in (self.file, self.clip) if item),
             }
         if action != "confirm" or not self.pending:
             raise PermissionError
@@ -282,17 +343,20 @@ class Messenger:
         archived = p.get("archive") is True
         selected = cid in self.status()["watch"]
         saved = {}
+        copies = {}
         missing = set()
         if archived:
-            with self.store.tx() as db:
-                heads = db.execute(
-                    """SELECT h.mid,e.body FROM heads h JOIN events e ON e.seq=h.seq
-                       WHERE h.chat=? AND h.status='visible' AND h.mid<? ORDER BY h.mid DESC LIMIT 30""",
-                    (cid, before or 2**53),
-                ).fetchall()
+            heads = archived_page(self.store, cid, before, query, 30)
             raw = []
             for h in heads:
                 mid = h["mid"]
+                if h["status"] == "retained":
+                    if retained(self.store, cid, mid):
+                        copies[mid] = fields(Message(**json.loads(h["body"]))) | {
+                            "retained": True,
+                            "live": False,
+                        }
+                    continue
                 try:
                     current = await self.api.call("getMessage", chat_id=cid, message_id=mid)
                 except TelegramError as error:
@@ -312,7 +376,8 @@ class Messenger:
                 page = await self.api.call("getChatHistory", only_local=False, **args)
             raw = page["messages"]
         rows = {mid: {"restricted": True, "temporary": False} for mid in missing}
-        cursor = min(missing, default=0)
+        rows.update(copies)
+        cursor = min(rows, default=0)
         for item in raw:
             if item["chat_id"] != cid:
                 raise PermissionError
@@ -331,12 +396,27 @@ class Messenger:
                         }
                     )
                 rows[mid] = {"restricted": True, "temporary": disappearing(item)}
+                if (
+                    self.store.managed
+                    and not disappearing(item)
+                    and item.get("can_be_saved") is True
+                    and item["content"]["@type"] not in FIELDS
+                    and item["content"]["@type"] not in ("messagePhoto", "messageText")
+                ):
+                    # TODO: отдельные представления для иных типов содержимого TDLib.
+                    rows[mid].update(
+                        reason="unsupported_content",
+                        status="todo",
+                        message="Этот тип сообщения пока не поддерживается.",
+                    )
                 continue
             if archived and (saved[mid]["text"] != m.text or saved[mid]["kind"] != m.kind):
                 rows[mid] = {"restricted": True, "temporary": False}
                 continue
             if selected and not archived and not self.readonly:
-                self.store.apply({"@type": "updateNewMessage", "message": item}, True)
+                self.store.apply(
+                    {"@type": "updateNewMessage", "message": item}, True, verified=True
+                )
             rows[mid] = dict(
                 id=mid,
                 text=saved[mid]["text"] if archived else m.text,
@@ -346,7 +426,20 @@ class Messenger:
                 out=m.outgoing,
                 **display(m),
             )
-        self.visible = {i for i, r in rows.items() if not r.get("restricted")}
+        if self.store.managed:
+            for mid in missing:
+                rows[mid].update(
+                    reason="message_missing",
+                    message="Оригинал недоступен. Подтверждённой копии нет.",
+                )
+            for mid in list(copies):
+                if not retained(self.store, cid, mid):
+                    rows.pop(mid, None)
+            enrich(self.store, cid, rows)
+        self.visible = {
+            i for i, r in rows.items() if not r.get("restricted") and not r.get("retained")
+        }
+        self.archived_ids = set(copies).intersection(rows) if archived else set()
         return {"rows": [rows[i] for i in sorted(rows)], "before": cursor, "quota": self.status()}
 
 

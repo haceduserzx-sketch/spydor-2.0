@@ -53,9 +53,23 @@ async def capture(portal, uid):
             ORDER BY p.retry,h.seq LIMIT 1""",
             (int(time.time()),),
         ).fetchone()
+        if not row and store.retained_chats:
+            row = db.execute(
+                """SELECT a.chat,a.mid,h.seq,e.body FROM approved_copies a
+                 JOIN heads h USING(chat,mid) JOIN events e ON e.seq=h.seq JOIN watch w ON w.chat=a.chat
+                 WHERE a.verified=0 AND a.retry<=? AND h.status='visible'
+                 AND json_extract(CAST(e.body AS TEXT),'$.kind')='messageText'
+                 AND json_extract(CAST(e.body AS TEXT),'$.sent')>=w.since
+                 ORDER BY a.retry,h.seq LIMIT 1""",
+                (int(time.time()),),
+            ).fetchone()
         if not row:
             return False
         cid, mid, seq, body = row
+        db.execute(
+            "UPDATE approved_copies SET retry=? WHERE chat=? AND mid=?",
+            (int(time.time()) + 60, cid, mid),
+        )
         db.execute(
             "UPDATE pending_media SET retry=? WHERE chat=? AND mid=?",
             (int(time.time()) + 60, cid, mid),
@@ -74,8 +88,17 @@ async def capture(portal, uid):
         m = normalize(raw)
         saved = json.loads(body)
         if (m.kind, m.text, m.sent) != (saved["kind"], saved["text"], saved["sent"]):
-            store.apply({"@type": "updateNewMessage", "message": raw})
+            store.apply({"@type": "updateNewMessage", "message": raw}, verified=True)
             return False
+        if cid in store.retained_chats:
+            with store.tx() as db:
+                db.execute(
+                    """UPDATE approved_copies SET verified=1 WHERE chat=? AND mid=?
+                AND EXISTS (SELECT 1 FROM heads WHERE chat=? AND mid=? AND seq=? AND status='visible')""",
+                    (cid, mid, cid, mid, seq),
+                )
+        if m.kind == "messageText":
+            return True
         content = raw["content"]
         parts = {"asset": attachment(content)}
         if m.kind == "messagePhoto" and content.get("video"):

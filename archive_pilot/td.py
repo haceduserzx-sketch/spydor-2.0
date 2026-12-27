@@ -64,14 +64,17 @@ class Native:
             self._mailboxes.pop(self.id, None)
 
 
-def parameters(root: Path):
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise RuntimeError("Для входа используйте личный интерактивный терминал")
-    api_id = int(os.environ.get("PILOT_API_ID", "0"))
-    api_hash = os.environ.get("PILOT_API_HASH")
+def parameters(root: Path, *, api_id=None, api_hash=None, password=None):
+    if api_id is None:
+        api_id = int(os.environ.get("PILOT_API_ID", "0"))
+    if api_hash is None:
+        api_hash = os.environ.get("PILOT_API_HASH")
     if api_id <= 0 or not api_hash:
         raise ValueError("Задайте PILOT_API_ID и PILOT_API_HASH в локальном окружении")
-    password = getpass("Отдельный ключ локальной базы TDLib (сохраните у себя): ")
+    if password is None:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise RuntimeError("Для входа используйте личный интерактивный терминал")
+        password = getpass("Отдельный ключ локальной базы TDLib (сохраните у себя): ")
     if len(password) < 16:
         raise ValueError("Нужен отдельный случайный ключ длиной от 16 символов")
     return dict(
@@ -108,6 +111,9 @@ class Client:
         self.number = 0
         self.pending = None
         self.catalog = {}
+        self.supergroup_chats = {}
+        self.basic_group_chats = {}
+        self.denied_chats = set()
         self.handler = None
         self.state = {}
         self.state_no = 0
@@ -170,7 +176,7 @@ class Client:
         finally:
             self.pending = None
 
-    async def login(self, settings, owner, show_qr=display_qr, secret=getpass):
+    async def login(self, settings, owner, show_qr=display_qr, secret=getpass, *, interactive=True):
         await self.call("getOption", name="version")
         handled = 0
         deadline = time.monotonic() + 300
@@ -180,6 +186,13 @@ class Client:
                 continue
             handled = self.state_no
             state = self.state["@type"]
+            if not interactive and state in {
+                "authorizationStateWaitPhoneNumber",
+                "authorizationStateWaitOtherDeviceConfirmation",
+                "authorizationStateWaitPassword",
+                "authorizationStateWaitCode",
+            }:
+                raise PermissionError("Требуется вход в личном терминале")
             if state == "authorizationStateWaitTdlibParameters":
                 await self.call("setTdlibParameters", **settings)
             elif state == "authorizationStateWaitPhoneNumber":

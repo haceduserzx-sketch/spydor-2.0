@@ -8,9 +8,7 @@ import ssl
 import sys
 import time
 from contextlib import AsyncExitStack
-from getpass import getpass
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .accounts import notice
 from .capture import capture
@@ -18,9 +16,15 @@ from .config import Plan
 from .download import Delivery, serve
 from .export import snapshot
 from .gate import Roster
-from .history import check_chat
+from .history import (
+    check_chat,
+    disappearing,
+    restricted_basic_group,
+    restricted_supergroup,
+)
 from .local import home, recover_scratch, scratch, single_instance
 from .portal import Portal
+from .stand import Credentials, SetupError, check_origin, check_tls
 from .store import Store
 from .td import Client, Native, parameters
 
@@ -39,14 +43,40 @@ EVENTS = {
 def updates(portal, uid):
     acc = portal.accounts[uid]
     store = acc.store
+    api = portal.profiles[uid][0]
 
     async def accept(update):
         kind = update["@type"]
+        if kind in ("updateSupergroup", "updateBasicGroup"):
+            basic = kind == "updateBasicGroup"
+            group = update["basic_group" if basic else "supergroup"]
+            chats = api.basic_group_chats if basic else api.supergroup_chats
+            cid = chats.get(group["id"])
+            if cid not in portal.roster.scopes[uid]:
+                return
+            restricted = restricted_basic_group if basic else restricted_supergroup
+            if not restricted(group):
+                return
+            # Не делаем вложенный запрос в TDLib. Отзываем допуск до повторного запуска.
+            api.denied_chats.add(cid)
+            api.approved_groups.discard(cid)
+            kind = "updateChatHasProtectedContent"
+            update = {"@type": kind, "has_protected_content": True, "chat_id": cid}
         if kind == "updateMessageSendSucceeded":
             kind = "updateNewMessage"
             update = {"@type": kind, "message": update["message"]}
         if kind not in EVENTS:
             return
+        if kind == "updateMessageContent" and disappearing(
+            {"content": update.get("new_content", {})}
+        ):
+            # Даже после блокировки или остановки наблюдения снимаем копию с выдачи.
+            kind = "updateMessageEphemeralContent"
+            update = {
+                "@type": kind,
+                "chat_id": update["chat_id"],
+                "message_id": update["message_id"],
+            }
         cid = update.get("message", update).get("chat_id")
         if cid not in portal.roster.scopes[uid]:
             return
@@ -56,6 +86,8 @@ def updates(portal, uid):
             "updateChatMessageAutoDeleteTime",
             "updateMessageEphemeralContent",
         )
+        if not destructive and cid in getattr(api, "denied_chats", ()):
+            return
         if not destructive and (
             acc.state()["blocked"] or (cid > 0 and portal.accounts[cid].state()["blocked"])
         ):
@@ -76,7 +108,6 @@ def updates(portal, uid):
                 or kind == "updateMessageEphemeralContent"
                 or update.get("has_protected_content")
                 or update.get("message_auto_delete_time")
-                or update.get("new_content", {}).get("is_secret")
             ):
                 with store.tx() as db:
                     db.execute(
@@ -168,39 +199,42 @@ async def idle(portal):
 async def run(args):
     roster = Roster.read(args.roster)
     plan = Plan.load(args.config)
+    check_stand = getattr(args, "check_stand", False)
+    if check_stand and not args.origin:
+        raise SetupError("Укажите --origin для проверки стенда")
     if args.origin:
-        url = urlsplit(args.origin)
-        if (
-            url.scheme != "https"
-            or not url.hostname
-            or url.username
-            or url.password
-            or url.path
-            or url.query
-            or url.fragment
-        ):
-            raise ValueError("Укажите точный HTTPS origin без пути")
+        check_origin(args.origin)
     if not 1 <= args.port <= 65535:
-        raise ValueError("Некорректный порт")
+        raise SetupError("Некорректный порт")
     if args.cert or args.key or not args.check:
         if not (args.cert and args.key):
-            raise ValueError("Нужны --cert и --key")
-        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(args.cert, args.key)
+            raise SetupError("Нужны --cert и --key")
+        try:
+            check_tls(args.cert, args.key, handshake=check_stand)
+        except (ssl.SSLError, OSError):
+            raise SetupError("Проверьте внутренний сертификат, ключ и SAN localhost") from None
     base = home() / "closed-beta"
     disk = next(p for p in (base, *base.parents) if p.is_dir())
     plan.space(disk, 5_000_000 * len(roster.scopes))
-    if args.check:
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if not args.check:
+        credentials = Credentials.load(
+            roster.scopes,
+            getattr(args, "private", None) or os.environ.get("SPYDOR_PRIVATE"),
+            interactive=interactive and not check_stand,
+        )
+    if args.check or check_stand:
         print(
             f"Профилей {len(roster.scopes)}, разрешённых связей {sum(map(len, roster.scopes.values()))}, "
             f"квота {plan.base} байт, резерв {plan.reserve + plan.shared_margin} байт. "
-            f"TLS {'проверена пара' if args.cert else 'пара не указана'}. Без входа и запуска сервера."
+            f"Разработчик {'включён' if roster.developer_mode else 'выключен'}. "
+            f"Привязка 127.0.0.1:{args.port}. "
+            f"TLS {'проверена пара' if args.cert else 'пара не указана'}. "
+            f"{'Локальный TLS и заполнение секретов проверены. ' if check_stand else ''}"
+            "Без входа и запуска сервера."
         )
         return
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise RuntimeError("Нужен личный терминал")
-    token = getpass("Токен отдельного бота закрытого теста Mini App: ").strip()
-    if not token:
-        raise ValueError("Не задан токен закрытой беты")
+    credentials.clear_environment()
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     async with AsyncExitStack() as stack:
         stack.enter_context(single_instance(base))
@@ -214,12 +248,26 @@ async def run(args):
             print("Профиль TDLib", uid, flush=True)
             api = Client(Native())
             stack.push_async_callback(api.close)
-            await api.login(parameters(store.root), uid)
+            await api.login(
+                parameters(
+                    store.root,
+                    api_id=credentials.api_id,
+                    api_hash=credentials.api_hash,
+                    password=credentials.db_keys[uid],
+                ),
+                uid,
+                interactive=interactive,
+            )
             api.approved_groups = {cid for cid in dialogs if cid < 0}
             for cid in dialogs:
-                await check_chat(api, cid)
+                chat = await check_chat(api, cid)
+                if chat["type"]["@type"] == "chatTypeSupergroup":
+                    api.supergroup_chats[chat["type"]["supergroup_id"]] = cid
+                elif chat["type"]["@type"] == "chatTypeBasicGroup":
+                    api.basic_group_chats[chat["type"]["basic_group_id"]] = cid
             profiles[uid] = (api, store)
-        portal = Portal(roster, profiles, token, temp)
+        portal = Portal(roster, profiles, credentials.bot_token, temp)
+        del credentials
         stack.callback(portal.close)
         for uid, (api, store) in profiles.items():
             api.handler = updates(portal, uid)
@@ -241,11 +289,18 @@ def main():
     parser.add_argument(
         "--config", type=Path, default=Path(__file__).resolve().parent.parent / "pilot.toml"
     )
-    parser.add_argument(
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument(
         "--check",
         action="store_true",
         help="Проверить настройки и резерв без входа и запуска сервера",
     )
+    checks.add_argument(
+        "--check-stand",
+        action="store_true",
+        help="Проверить также локальный TLS и заполнение секретов офлайн",
+    )
+    parser.add_argument("--private", type=Path, help="Локальный файл секретов TOML вне проекта")
     parser.add_argument("--cert", type=Path)
     parser.add_argument("--key", type=Path)
     parser.add_argument("--port", type=int, default=8443)
@@ -256,6 +311,9 @@ def main():
         asyncio.run(run(parser.parse_args()))
     except KeyboardInterrupt:
         print("Сеансы закрыты")
+    except SetupError as error:
+        print("Настройки стенда.", error)
+        raise SystemExit(1) from None
     except Exception as error:
         print("Ошибка запуска закрытой беты", type(error).__name__)
         raise SystemExit(1) from None
