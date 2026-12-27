@@ -40,7 +40,7 @@ def retained(store, cid, mid):
         return bool(
             db.execute(
                 """SELECT 1 FROM heads JOIN approved_copies USING(chat,mid)
-                 WHERE chat=? AND mid=? AND status='retained' AND verified=1""",
+                 WHERE chat=? AND mid=? AND status='retained'""",
                 (cid, mid),
             ).fetchone()
         )

@@ -160,6 +160,4 @@ async def capture(portal, uid):
                 db.execute("UPDATE profile SET generation=generation+1")
             return True
     except ProtectedChat:
-        with store.tx() as db:
-            store.purge_chat(db, cid)
         return False

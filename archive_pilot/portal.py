@@ -381,7 +381,7 @@ class Portal:
         uid = app.store.owner
         acc = self.accounts[uid]
         developer = app.actor == self.roster.admin and self.roster.developer_mode
-        if op in UNFINISHED or op in ("view_once", "unlocker", "antilock", "save_ephemeral"):
+        if op in ("view_once", "unlocker", "antilock", "save_ephemeral"):
             unsupported(op)
         if op == "capabilities":
             return dict(

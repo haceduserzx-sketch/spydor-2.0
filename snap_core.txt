@@ -1,0 +1,2424 @@
+﻿
+===== gate.py =====
+"""Закрытый допуск Telegram WebApp. Нет регистрации из HTTP."""
+
+import hmac
+import json
+import secrets
+import threading
+import time
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import parse_qsl
+
+from .accounts import integer
+
+
+@dataclass(frozen=True)
+class Roster:
+    admin: int
+    scopes: dict
+    send: bool = False
+    developer_mode: bool = True
+    retained_chats: dict[int, tuple[int, ...]] = field(default_factory=dict)
+
+    @classmethod
+    def read(cls, path):
+        config = tomllib.loads(Path(path).read_text("utf8"))
+        # У списков этапа 4 режим диагностики уже был включён и требовал согласия.
+        developer = config.get("developer_mode", True)
+        if type(developer) is not bool or config.get("public_access", False) is not False:
+            raise ValueError("Проверьте режим разработчика. Публичный доступ запрещён")
+        admin = integer(config["admin"], 1, 2**53 - 1)
+        scopes = {}
+        retention = {}
+        for entry in config["accounts"]:
+            user = integer(entry["id"], 1, 2**53 - 1)
+            chats = entry["chats"]
+            if (
+                user in scopes
+                or entry.get("diagnostic_consent") is not True
+                or not isinstance(chats, list)
+                or not 1 <= len(chats) <= 20
+                or any(not integer(cid, -(2**53) + 1, 2**53 - 1) for cid in chats)
+            ):
+                raise ValueError("Проверьте ID, согласие на диагностику и список тестовых чатов")
+            scopes[user] = tuple(dict.fromkeys(chats))
+            retained = entry.get("retained_chats", [])
+            if not isinstance(retained, list) or any(
+                type(cid) is not int or cid not in scopes[user] for cid in retained
+            ):
+                raise ValueError(
+                    "Хранение удалённых записей допускается только для выбранных чатов"
+                )
+            retention[user] = tuple(dict.fromkeys(retained))
+        if admin not in scopes or not 1 <= len(scopes) <= 5:
+            raise ValueError("Требуется один администратор в списке до пяти аккаунтов")
+        if any(cid > 0 and cid not in scopes for chats in scopes.values() for cid in chats):
+            raise ValueError("Личные чаты допускаются только между одобренными аккаунтами")
+        if any(
+            cid > 0 and user not in retention[cid]
+            for user, selected in retention.items()
+            for cid in selected
+        ):
+            raise ValueError("Для хранения удалённых записей требуется согласие обеих сторон")
+        return cls(admin, scopes, config.get("allow_send") is True, developer, retention)
+
+
+def verify_init(raw, bot_token, now):
+    if not bot_token or not isinstance(raw, str) or not 1 <= len(raw) <= 16384:
+        raise PermissionError
+    pairs = parse_qsl(raw, strict_parsing=True, keep_blank_values=True, max_num_fields=40)
+    fields = dict(pairs)
+    if len(fields) != len(pairs) or any("\n" in k + v or "\r" in k + v for k, v in pairs):
+        raise PermissionError
+    received = fields.pop("hash", "")
+    payload = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    key = hmac.digest(b"WebAppData", bot_token.encode(), "sha256")
+    signature = hmac.digest(key, payload.encode(), "sha256").hex()
+    if (
+        not hmac.compare_digest(signature, received)
+        or not -15 <= now - int(fields["auth_date"]) <= 300
+    ):
+        raise PermissionError("Откройте Mini App заново")
+    user = json.loads(fields["user"])
+    if not isinstance(user, dict) or user.get("is_bot"):
+        raise PermissionError
+    return integer(user["id"], 1, 2**53 - 1), signature
+
+
+class Gate:
+    def __init__(self, roster, accounts, token):
+        self.roster = roster
+        self.accounts = accounts
+        self._token = token
+        self.sessions = {}
+        self.lock = threading.RLock()
+
+    def active(self, uid):
+        if type(uid) is not int or uid not in self.roster.scopes:
+            raise PermissionError
+        state = self.accounts[uid].state()
+        if state["blocked"]:
+            raise PermissionError
+        return state["epoch"]
+
+    def login(self, raw):
+        uid, signature = verify_init(raw, self._token, int(time.time()))
+        epoch = self.active(uid)
+        self.accounts[uid].consume(signature)
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            for key, record in list(self.sessions.items()):
+                if record[0] == uid or time.monotonic() >= record[2]:
+                    self.sessions.pop(key, None)
+            self.sessions[token] = (uid, epoch, time.monotonic() + 1800)
+        return token
+
+    def viewer(self, token):
+        with self.lock:
+            session = self.sessions.get(token)
+            if (
+                not session
+                or time.monotonic() >= session[2]
+                or self.active(session[0]) != session[1]
+            ):
+                raise PermissionError("Сессия недоступна")
+            return session[0]
+
+    def subject(self, token, subject):
+        viewer = self.viewer(token)
+        if viewer != subject and (viewer != self.roster.admin or not self.roster.developer_mode):
+            raise PermissionError
+        return self.active(subject)
+
+===== journal.py =====
+"""Чтение версий и разрешённых архивных копий внутри одного профиля."""
+
+import json
+
+from .accounts import audit, integer
+from .errors import ApiError
+from .history import Message, check_chat, disappearing, normalize
+from .media import permitted
+from .presentation import comparison, display
+from .td import TelegramError
+
+
+def configure(store, chats):
+    store.retained_chats = frozenset(chats)
+    with store.tx() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS retention_policy(chat INTEGER PRIMARY KEY)")
+        old = {r[0] for r in db.execute("SELECT chat FROM retention_policy")}
+        for cid in old - store.retained_chats:
+            # При отзыве согласия старые копии нельзя открыть через список ZIP.
+            db.execute(
+                """UPDATE deliveries SET revoked=1 WHERE removed IS NULL AND EXISTS
+                  (SELECT 1 FROM json_each(deliveries.scope) WHERE value=?)""",
+                (cid,),
+            )
+            ids = db.execute(
+                "SELECT mid FROM heads WHERE chat=? AND status='retained'", (cid,)
+            ).fetchall()
+            for (mid,) in ids:
+                store.hide(db, cid, mid, "deleted")
+            db.execute("DELETE FROM approved_copies WHERE chat=?", (cid,))
+        if old != store.retained_chats:
+            db.execute("DELETE FROM retention_policy")
+            db.executemany("INSERT INTO retention_policy VALUES(?)", [(cid,) for cid in chats])
+
+
+def retained(store, cid, mid):
+    if cid not in store.retained_chats:
+        return False
+    with store.tx() as db:
+        return bool(
+            db.execute(
+                """SELECT 1 FROM heads JOIN approved_copies USING(chat,mid)
+                 WHERE chat=? AND mid=? AND status='retained' AND verified=1""",
+                (cid, mid),
+            ).fetchone()
+        )
+
+
+def archived_page(store, cid, before, query, limit):
+    with store.tx() as db:
+        # SQLite NOCASE не учитывает кириллицу. Запрос не подставляется в SQL.
+        needle = query.casefold()
+        db.create_function("matches", 1, lambda text: needle in text.casefold())
+        return db.execute(
+            """SELECT h.mid,h.status,e.body FROM heads h JOIN events e ON e.seq=h.seq
+          WHERE h.chat=? AND (h.status='visible' OR (h.status='retained' AND ?))
+          AND h.mid<? AND (?='' OR matches(json_extract(CAST(e.body AS TEXT),'$.text')))
+          ORDER BY h.mid DESC LIMIT ?""",
+            (cid, cid in store.retained_chats, before or 2**53, query, limit),
+        ).fetchall()
+
+
+def info(db, cid, mid):
+    parts = {r[0] for r in db.execute("SELECT part FROM assets WHERE chat=? AND mid=?", (cid, mid))}
+    count = db.execute(
+        """SELECT count(*) FROM events WHERE chat=? AND mid=? AND body IS NOT NULL
+       AND kind!='reactions'""",
+        (cid, mid),
+    ).fetchone()[0]
+    return dict(local="asset" in parts, live_local="live_asset" in parts, versions=count)
+
+
+def enrich(store, cid, rows):
+    with store.tx() as db:
+        for mid, row in rows.items():
+            if row.get("restricted"):
+                temp = row["temporary"]
+                row.setdefault("reason", "ephemeral_restricted" if temp else "restricted")
+                row.setdefault(
+                    "message",
+                    "Одноразовый или исчезающий материал. Откройте в Telegram."
+                    if temp
+                    else "Сообщение недоступно для сохранения.",
+                )
+                continue
+            row.update(info(db, cid, mid))
+            head = db.execute(
+                "SELECT edited FROM heads WHERE chat=? AND mid=?", (cid, mid)
+            ).fetchone()
+            if head:
+                row["edited"] = max(row["edited"], head[0])
+
+
+def fields(m):
+    return dict(id=m.mid, text=m.text, kind=m.kind, date=m.sent, out=m.outgoing, **display(m))
+
+
+async def read_item(api, store, cid, mid):
+    if retained(store, cid, mid):
+        with store.tx() as db:
+            row = db.execute(
+                """SELECT body FROM heads JOIN events USING(seq,chat,mid)
+                     WHERE chat=? AND mid=? AND status='retained'""",
+                (cid, mid),
+            ).fetchone()
+            if row:
+                return Message(**json.loads(row[0])), None
+        raise PermissionError
+    try:
+        raw = await api.call("getMessage", chat_id=cid, message_id=mid)
+    except TelegramError as exc:
+        if exc.code not in (400, 404):
+            raise
+        raise ApiError(
+            "message_missing", "Сообщение недоступно, подтверждённой копии нет.", 404
+        ) from exc
+    if not raw or (raw.get("chat_id"), raw.get("id")) != (cid, mid):
+        raise PermissionError
+    if disappearing(raw):
+        raise ApiError(
+            "ephemeral_restricted", "Одноразовый материал доступен только в Telegram.", 403
+        )
+    if not await permitted(api, raw):
+        raise ApiError("restricted", "Telegram не разрешает доступ к материалу.", 403)
+    return normalize(raw), raw
+
+
+async def inspect_item(app, p, developer):
+    cid = p["chat"]
+    mid = integer(p["mid"], 1, 2**53 - 1)
+    offset = integer(p.get("offset", 0), 0, 2**31 - 1)
+    await check_chat(app.api, cid)
+    current, raw = await read_item(app.api, app.store, cid, mid)
+    result = dict(current=fields(current), retained=raw is None, status="ok")
+    with app.store.tx() as db:
+        result.update(info(db, cid, mid))
+        result["versions"] = []
+        rows = db.execute(
+            """SELECT body,received,kind FROM events WHERE chat=? AND mid=?
+          AND body IS NOT NULL AND kind!='reactions' ORDER BY seq DESC LIMIT 31 OFFSET ?""",
+            (cid, mid, offset),
+        ).fetchall()
+        for row in rows[:30]:
+            m = Message(**json.loads(row["body"]))
+            stamp = m.edited or (
+                row["received"] // 1_000_000_000 if row["kind"] == "content" else m.sent
+            )
+            result["versions"].append(fields(m) | {"date": stamp})
+        result.update(more=len(rows) > 30, next=offset + len(result["versions"]))
+        head = db.execute(
+            """SELECT body FROM heads JOIN events USING(chat,mid,seq)
+                WHERE chat=? AND mid=? AND status IN ('visible','retained')""",
+            (cid, mid),
+        ).fetchone()
+        if head:
+            last = Message(**json.loads(head[0]))
+            if (last.kind, last.text) != (current.kind, current.text):
+                result["status"] = "changed"
+        if developer:
+            audit(db, app.actor, "inspect", cid)
+            if raw is not None:
+                result["comparison"] = comparison(raw, current)
+    app.inspected = (cid, mid)
+    return result
+
+===== portal.py =====
+"""Маршрутизация закрытой беты. Субъект определяется только проверенным входом."""
+
+import asyncio
+import json
+import os
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
+from .accounts import Account, audit, integer, line, notice, now
+from .capture import enable
+from .convert import convert
+from .errors import UNFINISHED, ApiError, unsupported
+from .export import check_snapshot, snapshot, verify
+from .gate import Gate
+from .history import SponsoredChannel, check_chat, normalize
+from .issued import periods, reissue
+from .jobs import Jobs, avatar, day, make_plan, part_range
+from .journal import configure, inspect_item
+from .library import media_request
+from .media import permitted, stage, sticker_thumbnail
+from .messenger import Messenger
+from .presentation import comparison
+from .search import search
+from .storage import Vault
+
+
+class Portal:
+    def __init__(self, roster, profiles, token, root):
+        if set(roster.scopes) != set(profiles) or any(
+            uid != db.owner for uid, (_, db) in profiles.items()
+        ):
+            raise ValueError("Ожидается отдельный профиль каждого участника")
+        self.roster = roster
+        self.accounts = {k: Account(s) for k, (_, s) in profiles.items()}
+        self.gate = Gate(roster, self.accounts, token)
+        self.profiles = profiles
+        self.locks = {k: threading.RLock() for k in profiles}
+        self.views = {}
+        self.root = Path(root)
+        self.heavy = threading.BoundedSemaphore(1)
+        self.jobs = Jobs(self.heavy)
+        self.origin = None
+        self.mutex = threading.RLock()
+        self.retired = set()
+        self.vaults = {}
+        for uid, (_, store) in profiles.items():
+            enable(store)
+            configure(store, roster.retained_chats.get(uid, ()))
+            self.vaults[uid] = Vault(store)
+            self.import_receipts(store, self.vaults[uid])
+            self.vaults[uid].expire()
+
+    @staticmethod
+    def import_receipts(store, vault):
+        # У старых снимков нет достоверного времени получения. Срок не запускаем.
+        with store.tx() as db:
+            for name, digest, size in db.execute("""SELECT name,digest,size FROM receipts
+                   WHERE name NOT IN (SELECT name FROM deliveries)""").fetchall():
+                try:
+                    meta = verify(vault, name, (digest, size))
+                    if meta["type"] != "snapshot" or meta["owner"] != store.owner:
+                        continue
+                    with (
+                        ZipFile(vault.path(name)) as archive,
+                        archive.open("events.jsonl") as stream,
+                    ):
+                        scope = {json.loads(line)["chat"] for line in stream}
+                    if scope:
+                        vault.register(db, name, digest, size, scope)
+                except (OSError, ValueError, KeyError, BadZipFile):
+                    continue
+
+    def close(self):
+        self.jobs.close()
+        for app in self.views.values():
+            app.delivery.tickets.clear()
+
+    def retire(self, app):
+        app.delivery.tickets.clear()
+        self.retired.add(app)
+        if app in self.jobs.current:
+            self.jobs.current[app]["stop"].set()
+
+    def sweep(self):
+        """Отзыв ссылок немедленный, уборка — под блокировкой владельца."""
+        for uid, vault in self.vaults.items():
+            if self.locks[uid].acquire(False):
+                try:
+                    vault.expire()
+                except (OSError, sqlite3.Error):
+                    # Отказ диска не должен останавливать уборку других профилей.
+                    continue
+                finally:
+                    self.locks[uid].release()
+        with self.mutex:
+            for token, app in list(self.views.items()):
+                try:
+                    self.current(token)
+                except PermissionError:
+                    self.retire(app)
+                    self.views.pop(token, None)
+            for app in list(self.retired) + list(self.views.values()):
+                guard = self.locks[app.store.owner]
+                if not guard.acquire(False):
+                    continue
+                try:
+                    if self.jobs.current.get(app, {}).get("running") or app.uncertain:
+                        continue
+                    folder = app.dest.root
+                    if folder.is_symlink() or folder.resolve().parent != self.root.resolve():
+                        continue
+                    if app in self.retired:
+                        if folder.exists():
+                            shutil.rmtree(folder)
+                        self.jobs.current.pop(app, None)
+                        self.retired.discard(app)
+                        continue
+                    keep = set()
+                    for url, record in list(app.delivery.tickets.items()):
+                        if record[1] <= time.monotonic():
+                            app.delivery.tickets.pop(url, None)
+                            app.trusted_download.pop(url, None)
+                        else:
+                            keep.add(record[0])
+                    if app.pending and app.pending[1] <= time.monotonic():
+                        app.discard()
+                    if app.file and not app.pending and app.upload_until <= time.monotonic():
+                        app.discard()
+                    if app.clip:
+                        keep.add(app.clip[1])
+                    if app.file:
+                        keep.add(app.file[1])
+                    for source, target in list(app.trusted_download.items()):
+                        if isinstance(source, Path):
+                            if target in keep:
+                                keep.add(source)
+                            else:
+                                app.trusted_download.pop(source, None)
+                    for path in folder.rglob("*"):
+                        if (
+                            path.is_file()
+                            and path not in keep
+                            and path.resolve().is_relative_to(folder)
+                        ):
+                            path.unlink(missing_ok=True)
+                    app.cache = {k: v for k, v in app.cache.items() if v in keep}
+                except OSError:
+                    continue  # Файл ещё открыт загрузчиком. Повторить на следующем проходе.
+                finally:
+                    guard.release()
+
+    def login(self, raw):
+        token = self.gate.login(raw)
+        uid = self.gate.viewer(token)
+        with self.mutex:
+            for key, app in list(self.views.items()):
+                if app.actor == uid:
+                    self.retire(app)
+                    self.views.pop(key, None)
+            self.switch(token, uid)
+        return token
+
+    def switch(self, token, target):
+        actor = self.gate.viewer(token)
+        epoch = self.gate.subject(token, target)
+        api, store = self.profiles[target]
+        old = self.views.get(token)
+        if old:
+            if self.jobs.current.get(old, {}).get("running") or old.pending or old.uncertain:
+                raise ValueError("Завершите текущую операцию")
+            self.retire(old)
+        chats = {cid: str(cid) for cid in self.roster.scopes[target]}
+        app = Messenger(
+            api,
+            store,
+            chats,
+            self.root / secrets.token_hex(16),
+            actor == target and self.roster.send,
+        )
+        app.delivery.origin = self.origin
+        app.vault = self.vaults[target]
+        app.delivery.vault = app.vault.root
+        app.delivery.media = store.media.resolve()
+        app.search_page = None
+        app.search_lock = threading.Lock()
+        app.epoch = epoch
+        app.readonly = actor != target
+        app.actor = actor
+        app.plan = None
+        app.challenge = None
+        app.cache = {}
+        app.trusted_download = {}
+        self.views[token] = app
+        if app.readonly:
+            with store.tx() as db:
+                audit(db, actor, "diagnostics", target)
+                notice(db, "Администратор открыл ваш тестовый профиль в режиме диагностики")
+
+    def current(self, token):
+        app = self.views.get(token)
+        if (
+            not app
+            or self.gate.subject(token, app.store.owner) != app.epoch
+            or not getattr(app.api, "ready", True)
+        ):
+            raise PermissionError
+        return app
+
+    def find(self, token, path):
+        try:
+            app = self.current(token)
+            cid = app.trusted_download.get(path)
+            for subject in cid if isinstance(cid, tuple) else (cid,):
+                if subject:
+                    self.check_scope(app, subject)
+            found = app.delivery.find(path)
+            if found and found[0].parent == app.vault.root:
+                with app.store.tx() as db:
+                    app.vault.entry(db, found[0].name)
+            return found
+        except (PermissionError, KeyError):
+            return None
+
+    def streaming(self, token, path):
+        # Полная проверка прав при GET и возобновлении. Во время чтения отзыв
+        # удаляет сессию либо билет синхронно, без SQL-запроса на каждые 256 КиБ.
+        with self.gate.lock:
+            session = self.gate.sessions.get(token)
+            app = self.views.get(token)
+            ticket = app.delivery.tickets.get(path) if app else None
+            return bool(
+                session
+                and ticket
+                and getattr(app.api, "ready", True)
+                and time.monotonic() < min(session[2], ticket[1])
+            )
+
+    def upload(self, token, stream, length, ext, primary=None):
+        app = self.current(token)
+        if app.readonly:
+            raise PermissionError
+        with self.locks[app.store.owner], self.heavy:
+            if self.current(token) is not app:
+                raise PermissionError
+            self.check_scope(app, app.opened)
+            return app.upload(stream, length, ext, primary)
+
+    def admin(self, uid, p):
+        if uid != self.roster.admin:
+            raise PermissionError
+        action = p["action"]
+        if action == "members":
+            entries = []
+            for key, acc in self.accounts.items():
+                state = acc.summary()
+                entries.append(
+                    dict(
+                        id=key,
+                        blocked=state["state"]["blocked"],
+                        expires=state["state"]["expires"],
+                        active=state["active"],
+                        discount=state["state"]["discount"],
+                        used=state["used"],
+                        limit=state["limit"],
+                    )
+                )
+            return {
+                "members": entries,
+                "active": sum(x["active"] for x in entries),
+                "blocked": sum(x["blocked"] for x in entries),
+            }
+        if action == "broadcast":
+            message = line(p["message"], 1000)
+            group = p["group"]
+            request = line(p["request"], 100)
+            picks = p.get("ids", [])
+            if (
+                group not in ("all", "active", "expired", "selected")
+                or not isinstance(picks, list)
+                or any(type(v) is not int or v not in self.accounts for v in picks)
+            ):
+                raise ValueError
+            sent = 0
+            for target, acc in self.accounts.items():
+                state = acc.state()
+                active = state["expires"] > now()
+                if (
+                    state["blocked"]
+                    or not state["notify"]
+                    or (group == "selected" and target not in picks)
+                    or (group == "active" and not active)
+                    or (group == "expired" and active)
+                ):
+                    continue
+                with acc.store.tx() as db:
+                    notice(db, message, "broadcast:" + request)
+                    sent += db.execute("SELECT changes()").fetchone()[0]
+            return dict(delivered=sent)
+        key = integer(p["target"], 1, 2**53 - 1)
+        self.accounts[key].manage(uid, p)
+        if p["op"] == "block":
+            for app in list(self.views.values()):
+                if key in (app.store.owner, app.actor) or key in app.dialogs:
+                    app.delivery.tickets.clear()
+                    state = self.jobs.current.get(app)
+                    if state:
+                        state["stop"].set()
+        return {"ok": True}
+
+    def request(self, token, p):
+        viewer = self.gate.viewer(token)
+        action = p["action"]
+        if not isinstance(action, str):
+            raise ApiError("invalid_action", "Нужна строка действия.")
+        if action == "logout":
+            with self.gate.lock:
+                self.gate.sessions.pop(token, None)
+            return {}
+        if action == "switch":
+            target = p.get("account_id", p.get("target"))
+            if type(target) is not int or p.get("target", target) != target:
+                raise PermissionError
+            with self.mutex:
+                with self.locks[self.views[token].store.owner]:
+                    self.switch(token, target)
+            return {"ok": True, "account_id": target}
+        app = self.current(token)
+        owner = app.store.owner
+        if any(
+            type(p.get(k, owner)) is not int or p.get(k, owner) != owner
+            for k in ("account_id", "scope")
+        ):
+            raise PermissionError
+        if action in ("members", "manage", "broadcast"):
+            if app.readonly and action != "members":
+                raise PermissionError
+            return self.admin(viewer, p)
+        if action == "search_all":
+            if not app.search_lock.acquire(False):
+                raise ApiError("search_busy", "Предыдущий поиск ещё не завершён.", 409)
+            try:
+                return asyncio.run(search(self, token, app, p))
+            finally:
+                app.search_lock.release()
+        if action == "ping":
+            return {"ok": True}
+        if action == "job":
+            return self.jobs.status(app)
+        if action == "stop":
+            if not self.jobs.current.get(app, {}).get("running"):
+                raise ApiError("job_idle", "Нет активной выгрузки.", 409)
+            self.jobs.current[app]["stop"].set()
+            return {}
+        if self.jobs.current.get(app, {}).get("running"):
+            raise ValueError("Дождитесь выгрузки")
+        with self.locks[owner]:
+            if self.current(token) is not app:
+                raise PermissionError
+            result = asyncio.run(self.handle(token, app, p))
+            if self.current(token) is not app:
+                raise PermissionError
+            return result
+
+    def check_scope(self, app, cid):
+        if (
+            type(cid) is not int
+            or cid not in app.dialogs
+            or cid in getattr(app.api, "denied_chats", ())
+        ):
+            raise PermissionError
+        if cid > 0:
+            self.gate.active(cid)
+
+    async def handle(self, token, app, p):
+        op = p["action"]
+        uid = app.store.owner
+        acc = self.accounts[uid]
+        developer = app.actor == self.roster.admin and self.roster.developer_mode
+        if op in UNFINISHED or op in ("view_once", "unlocker", "antilock", "save_ephemeral"):
+            unsupported(op)
+        if op == "capabilities":
+            return dict(
+                account_id=uid,
+                developer_mode=developer,
+                readonly=app.readonly,
+                todo=UNFINISHED,
+                limits={"ephemeral": "telegram_only", "protected": "denied", "payments": "sandbox"},
+                media=[
+                    "document",
+                    "photo",
+                    "live_photo",
+                    "video",
+                    "round",
+                    "audio",
+                    "voice",
+                    "animation",
+                    "sticker",
+                ],
+            )
+        if app.readonly and op not in (
+            "list",
+            "open",
+            "history",
+            "preview",
+            "avatar",
+            "diagnose",
+            "read",
+            "inspect",
+            "local_media",
+        ):
+            raise PermissionError("Диагностика только для чтения")
+        if op == "list":
+            me = await app.api.call("getMe")
+            if me["id"] != uid:
+                raise PermissionError
+            prefs = acc.preferences()
+            dialogs = []
+            unavailable = []
+            for cid in app.dialogs:
+                try:
+                    self.check_scope(app, cid)
+                    chat = await check_chat(app.api, cid)
+                except SponsoredChannel:
+                    unavailable.append(
+                        dict(
+                            chat=cid,
+                            **ApiError(
+                                "sponsored_channel", UNFINISHED["sponsored_channel"], 501
+                            ).payload(),
+                        )
+                    )
+                    continue
+                except PermissionError:
+                    continue
+                title = chat.get("title") or str(cid)
+                app.dialogs[cid] = title
+                prefs_row = prefs.get(cid, {})
+                dialogs.append(
+                    dict(
+                        id=cid,
+                        kind="private"
+                        if cid > 0
+                        else "channel"
+                        if chat["type"].get("is_channel")
+                        else "group",
+                        retained_allowed=cid in app.store.retained_chats,
+                        title=prefs_row.get("title") or title,
+                        original=title,
+                        hidden=bool(prefs_row.get("hidden")) and not app.readonly,
+                    )
+                )
+            return dict(
+                dialogs=dialogs,
+                unavailable=unavailable,
+                account_id=uid,
+                developer_mode=developer,
+                accounts=[
+                    dict(account_id=k, name=(me.get("first_name") if k == uid else "Профиль"))
+                    for k, account in self.accounts.items()
+                    if not account.state()["blocked"]
+                ]
+                if developer
+                else [],
+                owner=uid,
+                actor=app.actor,
+                name=me.get("first_name", ""),
+                send=app.allow_send and not app.uncertain,
+                quota=app.status(),
+                demo=False,
+                readonly=app.readonly,
+                admin=app.actor == self.roster.admin,
+            )
+        if op == "profile":
+            return acc.summary() | {
+                "receipts": self.current_receipts(app),
+                "disk": app.store.disk(app.dest.root),
+            }
+        if op == "deliveries":
+            with app.store.tx() as db:
+                rows = db.execute(
+                    """SELECT name,size,digest,created,confirmed,scope FROM deliveries
+                  WHERE revoked=0 AND removed IS NULL AND (confirmed IS NULL OR confirmed>?)
+                  ORDER BY created DESC""",
+                    (time.time() - app.vault.lifetime,),
+                ).fetchall()
+            items = []
+            for row in rows:
+                try:
+                    for cid in json.loads(row["scope"]):
+                        self.check_scope(app, cid)
+                except PermissionError:
+                    continue
+                items.append(
+                    dict(
+                        name=row["name"],
+                        size=row["size"],
+                        digest=row["digest"],
+                        created=row["created"],
+                        expires=row["confirmed"] + app.vault.lifetime
+                        if row["confirmed"] is not None
+                        else None,
+                    )
+                )
+            return {"items": items}
+        if op in ("receive", "redownload"):
+            name = p["name"]
+            with app.store.tx() as db:
+                row = app.vault.entry(db, name)
+            scope = tuple(json.loads(row["scope"]))
+            for cid in scope:
+                self.check_scope(app, cid)
+                await check_chat(app.api, cid)
+            with self.heavy:
+                meta = verify(app.vault, name, (row["digest"], row["size"]))
+                if meta["owner"] != uid or self.current(token) is not app:
+                    raise PermissionError
+                with app.store.tx() as db:
+                    app.vault.entry(db, name)
+                    if op == "receive":
+                        return {"expires": app.vault.confirm(db, name, line(p["digest"], 64))}
+                return {"file": self.ticket(app, app.vault.path(name), scope)}
+        if op == "settings":
+            acc.settings(p)
+            return acc.summary()
+        if op == "seen":
+            with app.store.tx() as db:
+                db.execute("UPDATE inbox SET seen=1")
+            return {}
+        if op == "trial":
+            acc.trial(await app.api.call("getMe"))
+            return acc.summary()
+        if op == "refer":
+            acc.referral(self.accounts[integer(p["inviter"], 1, 2**53 - 1)])
+            return acc.summary()
+        if op == "quote":
+            return acc.quote(p["product"])
+        if op == "checkout":
+            if acc.checkout(p):
+                admin = self.accounts[self.roster.admin]
+                if admin.state()["payment_notice"]:
+                    with admin.store.tx() as db:
+                        notice(db, f"Тестовая покупка · {uid} · {p['stars']} XTR")
+            return acc.summary()
+        if op in ("unhide_all", "forget_all"):
+            return await self.archive(app, p)
+        if op == "retry":
+            plan = self.jobs.load(app)
+            if not plan:
+                raise ValueError("Нет плана")
+            cid = plan["chat"]
+        else:
+            if op not in {
+                "alias",
+                "plan",
+                "run",
+                "snapshot",
+                "clean",
+                "reset",
+                "forget",
+                "archives",
+                "copy",
+                "latest",
+                "avatar",
+                "preview",
+                "diagnose",
+                "react",
+                "open",
+                "read",
+                "history",
+                "watch",
+                "export",
+                "typing",
+                "prepare",
+                "confirm",
+                "cancel",
+                "link_media",
+                "local_media",
+                "inspect",
+            }:
+                unsupported(op)
+            cid = p["chat"]
+        self.check_scope(app, cid)
+        if op in ("link_media", "local_media"):
+            return await media_request(self, token, app, p)
+        if op == "inspect":
+            return await inspect_item(app, p, developer)
+        if op == "diagnose" and not developer:
+            raise PermissionError
+        if op in ("plan", "export") and p.get("split_bytes"):
+            unsupported("split_by_bytes")
+        if op == "alias":
+            acc.customize(cid, p["title"], p["hidden"])
+            return {}
+        if op in ("plan", "run", "retry"):
+            if op == "plan":
+                app.plan = await make_plan(app, cid, p)
+                return {
+                    k: app.plan[k] for k in ("parts", "estimate", "page", "boundary", "oversized")
+                } | {"total": len(app.plan["ids"])}
+            if op == "run":
+                plan = app.plan
+                if not plan or plan["chat"] != cid or time.time() - plan["created"] > 600:
+                    raise ValueError
+                if plan.get("boundary") and p.get("accept_partial") is not True:
+                    raise ValueError("Требуется подтверждение неполной истории")
+                if p.get("part_range"):
+                    lo, hi = part_range(p["part_range"], plan["parts"])
+                else:
+                    lo = integer(p["first"], 1, plan["parts"])
+                    hi = integer(p["last"], lo, plan["parts"])
+                starts = plan["starts"] + [len(plan["ids"])]
+                plan = dict(
+                    plan,
+                    ids=plan["ids"][starts[lo - 1] : starts[hi]],
+                    page_starts=[plan["ids"][i] for i in starts[lo:hi]],
+                )
+                del plan["starts"]
+                app.plan = None
+
+            def guard():
+                if self.current(token) is not app:
+                    raise PermissionError
+                self.check_scope(app, cid)
+
+            return self.jobs.start(app, plan, self.locks[uid], guard)
+        if op in ("snapshot", "clean", "reset", "forget", "archives", "copy", "latest"):
+            return await self.archive(app, p)
+        if op in ("avatar", "preview", "diagnose", "react"):
+            return await self.material(app, p)
+        if op == "read" and app.readonly:
+            return {}
+        if op == "open" and app.readonly:
+            await check_chat(app.api, cid)
+            app.inspected = None
+            app.visible.clear()
+            app.archived_ids.clear()
+            app.opened = cid
+            return await app.history(cid, {})
+        if op == "export":
+            with self.heavy:
+                result = await app.dispatch(p)
+                app.trusted_download[result["file"]["url"].removeprefix(self.origin)] = cid
+                return result
+        return await app.dispatch(p)
+
+    @staticmethod
+    def current_receipts(app):
+        with app.store.tx() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    """SELECT r.* FROM receipts r
+              JOIN deliveries d ON d.name=r.name JOIN profile p ON p.generation=r.generation
+              WHERE d.removed IS NULL AND d.revoked=0 AND (d.confirmed IS NULL OR d.confirmed>?)
+              ORDER BY r.rowid DESC LIMIT 5""",
+                    (time.time() - app.vault.lifetime,),
+                )
+            ]
+
+    async def material(self, app, p):
+        cid = p["chat"]
+        chat = await check_chat(app.api, cid)
+        if app.opened != cid:
+            raise PermissionError
+        if p["action"] == "avatar" and p.get("mid") is None:
+            photo = (chat.get("photo") or {}).get("small")
+            if not photo or not 0 < photo["size"] <= 512000:
+                return {}
+            folder = app.dest.root / "chat"
+            folder.mkdir(exist_ok=True)
+            path = folder / f"{cid}.jpg"
+            if not path.exists():
+                path, _ = await stage(
+                    app.api, app.store, dict(id=cid, content={}), folder, override=(photo, "jpg")
+                )
+            return self.ticket(app, path, cid)
+        mid = integer(p["mid"], 1, 2**53 - 1)
+        if mid not in app.visible:
+            raise PermissionError
+        raw = await app.api.call("getMessage", chat_id=cid, message_id=mid)
+        if raw["id"] != mid or raw["chat_id"] != cid or not await permitted(app.api, raw):
+            raise PermissionError
+        m = normalize(raw)
+        if p["action"] == "diagnose":
+            if app.actor != self.roster.admin:
+                raise PermissionError
+            with app.store.tx() as db:
+                audit(db, app.actor, "compare", cid)
+            report = comparison(raw, m)
+            if m.kind != "messageText":
+                from .media import attachment
+
+                entry = attachment(raw["content"])
+                report["source"]["bytes"] = entry[0].get("size", 0) if entry else None
+                report["processed"]["extension"] = entry[1] if entry else None
+                report["processed"]["live_photo"] = bool(
+                    raw["content"].get("video") and m.kind == "messagePhoto"
+                )
+            return report
+        if p["action"] == "react":
+            if (
+                app.readonly
+                or not app.allow_send
+                or p["emoji"]
+                not in (
+                    "👍",
+                    "❤️",
+                    "🔥",
+                    "😂",
+                    "👏",
+                    "👎",
+                    "💯",
+                    "😍",
+                    "🤔",
+                    "😢",
+                    "🎉",
+                    "🤩",
+                    "🤝",
+                    "🙏",
+                )
+            ):
+                raise PermissionError
+            kw = dict(
+                chat_id=cid,
+                message_id=mid,
+                reaction_type={"@type": "reactionTypeEmoji", "emoji": p["emoji"]},
+            )
+            if p.get("remove") is True:
+                await app.api.call("removeMessageReaction", **kw)
+            else:
+                await app.api.call(
+                    "addMessageReaction", is_big=False, update_recent_reactions=True, **kw
+                )
+            return {}
+        if p["action"] == "avatar":
+            path = await avatar(app.api, app.store, m.sender, app.dest.root)
+            return self.ticket(app, path, cid)
+        live = p.get("live") is True
+        if live and not (m.kind == "messagePhoto" and raw["content"].get("video")):
+            raise ValueError
+        key = (cid, mid, m.edited, live)
+        path = app.cache.get(key)
+        if not path or not path.exists():
+            with self.heavy:
+                folder = app.dest.root / secrets.token_hex(12)
+                folder.mkdir()
+                path, reason = await stage(app.api, app.store, raw, folder, live=live)
+                if not path:
+                    raise ValueError("Файл недоступен")
+                if not await permitted(app.api, raw):
+                    path.unlink(missing_ok=True)
+                    raise PermissionError
+                if m.kind in ("messageSticker", "messageVoiceNote"):
+                    preview = convert(path, app.store.plan)
+                    if path != preview:
+                        path.unlink()
+                        path = preview
+                    elif path.suffix == ".tgs":
+                        thumb = await sticker_thumbnail(app.api, app.store, raw, folder)
+                        if thumb:
+                            path.unlink()
+                            path = thumb
+                app.cache[key] = path
+        return self.ticket(app, path, cid)
+
+    def ticket(self, app, path, cid):
+        if not path:
+            return {}
+        if path.parent not in (app.dest.root, app.vault.root):
+            target = app.dest.root / (secrets.token_hex(16) + path.suffix)
+            if path in app.trusted_download and app.trusted_download[path].exists():
+                target = app.trusted_download[path]
+            else:
+                os.link(path, target)
+                app.trusted_download[path] = target
+            path = target
+        result = app.delivery.issue(app.store.owner, path, 300)
+        app.trusted_download[result["url"].removeprefix(self.origin)] = cid
+        return result
+
+    async def archive(self, app, p):
+        from .store import Store
+
+        store = app.store
+        op = p["action"]
+        if op == "unhide_all":
+            with store.tx() as db:
+                db.execute("UPDATE aliases SET hidden=0")
+            return {"ok": True}
+        cid = None if op == "forget_all" else p["chat"]
+        if op == "reset":
+            with store.tx() as db:
+                db.execute("DELETE FROM aliases")
+            return {}
+        if op in ("forget", "forget_all"):
+            if not p.get("confirm"):
+                app.challenge = (
+                    cid,
+                    secrets.token_hex(18),
+                    time.monotonic() + 60,
+                    app.status()["used"],
+                    store.status()["generation"],
+                )
+                return {"challenge": app.challenge[1]}
+            challenge = app.challenge
+            app.challenge = None
+            if (
+                not challenge
+                or challenge[0] != cid
+                or challenge[1] != p["confirm"]
+                or time.monotonic() > challenge[2]
+            ):
+                raise PermissionError
+            with store.tx() as db:
+                if store.quota(db)["generation"] != challenge[4]:
+                    raise PermissionError
+                if cid is None:
+                    db.execute("DELETE FROM heads")
+                    db.execute("DELETE FROM events")
+                    db.execute("DELETE FROM watch")
+                    db.execute("DELETE FROM aliases")
+                    db.execute("DELETE FROM alert_cycle")
+                    db.execute(
+                        "UPDATE profile SET generation=generation+1,used=0,blocked=0,warned=0"
+                    )
+                else:
+                    Store.purge_chat(db, cid)
+                    db.execute("DELETE FROM aliases WHERE chat=?", (cid,))
+                audit(db, app.actor, "privacy_delete", cid)
+            for view in list(self.views.values()):
+                if view.store is store:
+                    view.delivery.tickets.clear()
+                    view.cache.clear()
+                    view.plan = None
+                    view.inspected = None
+                    view.archived_ids.clear()
+                    view.search_page = None
+            try:
+                store.compact()
+            except (OSError, sqlite3.Error):
+                return app.status() | {"compacted": False}
+            return app.status() | {"compacted": True}
+        destination = app.vault
+        if op in ("copy", "latest", "clean"):
+            with store.tx() as db:
+                destination.entry(db, p["name"])
+        if op == "archives":
+            return periods(store, destination, cid, day(p["start"]), day(p["end"]) + 86400)
+        if op == "copy":
+            with store.tx() as db:
+                # Снимок может содержать несколько чатов. Учитывать всю исходную область.
+                issued = tuple(
+                    r[0]
+                    for r in db.execute(
+                        "SELECT DISTINCT chat FROM issued WHERE name=?", (p["name"],)
+                    )
+                )
+            if cid not in issued:
+                raise PermissionError
+            for other in issued:
+                self.check_scope(app, other)
+                await check_chat(app.api, other)
+            return {"file": self.ticket(app, reissue(store, destination, p["name"]), issued)}
+        with store.tx() as db:
+            chats = [r[0] for r in db.execute("SELECT DISTINCT chat FROM heads")]
+        for chat in chats:
+            self.check_scope(app, chat)
+            await check_chat(app.api, chat)
+        if op == "clean":
+            return check_snapshot(store, destination, p["name"], confirm=line(p["digest"], 64))
+        with self.heavy:
+            name = p["name"] if op == "latest" else snapshot(store, destination)
+            proof = check_snapshot(store, destination, name)
+            file = self.ticket(app, destination.path(name), tuple(chats))
+        return {"file": file, "name": name, **proof}
+
+===== history.py =====
+"""Страницы TDLib. В постоянный архив допускается лишь явно разрешённое содержимое."""
+
+import time
+from dataclasses import dataclass
+
+from .presentation import details
+from .td import TelegramError
+
+
+class ProtectedChat(PermissionError):
+    """Положительно подтверждён запрет. Ошибка сети не является запретом."""
+
+
+class SponsoredChannel(PermissionError):
+    """Канал требует специального интерфейса показа рекламы."""
+
+
+@dataclass(frozen=True)
+class Message:
+    chat: int
+    mid: int
+    sent: int
+    edited: int
+    sender: int
+    outgoing: bool
+    kind: str
+    text: str
+    details: dict | None = None
+
+
+def allowed_chat(chat):
+    return (
+        chat.get("type", {}).get("@type") == "chatTypePrivate"
+        and chat.get("has_protected_content") is False
+        and chat.get("message_auto_delete_time") == 0
+    )
+
+
+def active_member(status):
+    role = (status or {}).get("@type")
+    return role in ("chatMemberStatusMember", "chatMemberStatusAdministrator") or (
+        role == "chatMemberStatusCreator" and status.get("is_member") is True
+    )
+
+
+def restricted_basic_group(group):
+    return group.get("is_active") is not True or not active_member(group.get("status"))
+
+
+def restricted_supergroup(group):
+    return bool(
+        (group.get("usernames") or {}).get("active_usernames")
+        or group.get("restriction_info")
+        or group.get("has_location")
+        or not active_member(group.get("status"))
+    )
+
+
+async def check_chat(client, cid, *, linked=False):
+    if cid in getattr(client, "denied_chats", ()):
+        raise ProtectedChat("Отозван доступ к этому чату")
+    try:
+        chat = await client.call("getChat", chat_id=cid)
+    except TelegramError as error:
+        # После нового запуска без кэша локальный getChat может не знать диалог.
+        if error.code not in (400, 404):
+            raise
+        async for entry in client.dialogs():
+            if entry["id"] == cid:
+                break
+        else:
+            raise PermissionError("Диалог не найден в доступных списках") from error
+        chat = await client.call("getChat", chat_id=cid)
+    if chat["id"] == cid and (
+        chat.get("has_protected_content") or chat.get("message_auto_delete_time")
+    ):
+        raise ProtectedChat("Диалог защищён или настроено автоудаление")
+    typ = chat.get("type", {})
+    group_ok = cid in getattr(client, "approved_groups", ()) and (
+        typ.get("@type") == "chatTypeBasicGroup" or typ.get("@type") == "chatTypeSupergroup"
+    )
+    if group_ok and typ["@type"] == "chatTypeBasicGroup":
+        if not typ.get("basic_group_id"):
+            raise PermissionError("ID группы недоступен")
+        group = await client.call("getBasicGroup", basic_group_id=typ["basic_group_id"])
+        if group.get("id") != typ["basic_group_id"] or restricted_basic_group(group):
+            raise ProtectedChat("Нет членства в действующей группе")
+    elif group_ok:
+        if not typ.get("supergroup_id"):
+            raise PermissionError("ID супергруппы недоступен")
+        group = await client.call("getSupergroup", supergroup_id=typ["supergroup_id"])
+        if group.get("id") != typ["supergroup_id"] or restricted_supergroup(group):
+            raise ProtectedChat("Разрешены только закрытые каналы и группы без ограничений")
+    if group_ok and typ.get("is_channel"):
+        if not typ.get("supergroup_id"):
+            raise PermissionError("ID канала недоступен")
+        # Кэш принадлежит только текущей сессии, проверка членства выполняется всегда.
+        if not hasattr(client, "sponsored_cache"):
+            client.sponsored_cache = {}
+        until, sponsored = client.sponsored_cache.get(cid, (0, None))
+        if sponsored is None or time.monotonic() >= until:
+            sponsored = await client.call("getChatSponsoredMessages", chat_id=cid)
+            client.sponsored_cache[cid] = (time.monotonic() + 300, sponsored)
+        if sponsored.get("messages") != []:
+            # TODO Реализовать полный цикл показа и отчётности до допуска таких каналов.
+            raise SponsoredChannel("Канал требует поддержки спонсорских сообщений")
+    if cid in getattr(client, "denied_chats", ()):
+        raise ProtectedChat("Условия доступа изменились")
+    if (
+        (linked or group_ok)
+        and chat["id"] == cid
+        and chat.get("has_protected_content") is False
+        and chat.get("message_auto_delete_time") == 0
+        and chat.get("type", {}).get("@type") in ("chatTypeBasicGroup", "chatTypeSupergroup")
+    ):
+        return chat
+    if chat["id"] != cid or not allowed_chat(chat):
+        raise PermissionError("Нужен доступный личный диалог без защиты и автоудаления")
+    return chat
+
+
+def disappearing(raw):
+    content = raw.get("content", {})
+    return bool(
+        raw.get("auto_delete_in", 0)
+        or raw.get("self_destruct_type") is not None
+        or raw.get("self_destruct_in", 0)
+        or raw.get("ephemeral_content") is not None
+        or raw.get("ephemeral_message_id", 0)
+        or content.get("is_secret")
+        or content.get("@type", "").startswith("messageExpired")
+    )
+
+
+def normalize(raw, *, linked=False):
+    if (
+        raw.get("can_be_saved") is not True
+        or raw.get("auto_delete_in") != 0
+        or disappearing(raw)
+        or raw.get("restriction_info")
+        or raw.get("has_protected_content")
+        or raw.get("sending_state")
+        or raw.get("scheduling_state")
+    ):
+        return None
+    sender = raw.get("sender_id", {})
+    if sender.get("@type") == "messageSenderUser":
+        sender_id = sender["user_id"]
+    elif (
+        (linked or (raw.get("is_channel_post") is True and raw["chat_id"] < 0))
+        and sender.get("@type") == "messageSenderChat"
+        and sender.get("chat_id") == raw["chat_id"]
+    ):
+        sender_id = sender["chat_id"]
+    else:
+        return None
+    content = raw["content"]
+    t = content["@type"]
+    if t == "messageText":
+        text = content["text"]["text"]
+    elif t in {
+        "messagePhoto",
+        "messageVideo",
+        "messageAudio",
+        "messageVoiceNote",
+        "messageDocument",
+        "messageAnimation",
+        "messageVideoNote",
+        "messageSticker",
+    }:
+        text = content.get("caption", {}).get("text", "")
+    else:
+        return None
+    return Message(
+        raw["chat_id"],
+        raw["id"],
+        raw["date"],
+        raw.get("edit_date", 0),
+        sender_id,
+        raw["is_outgoing"],
+        t,
+        text,
+        details(raw) or None,
+    )
+
+
+async def pages(client, cid, start=0, end=None, max_pages=500):
+    """Границы UTC [start, end). Одна включительная позиция повторяется на соседних страницах."""
+    await check_chat(client, cid)
+    upper = end if end is not None else int(time.time()) + 1
+    anchor = 0
+    for _ in range(max_pages):
+        page = await client.call(
+            "getChatHistory",
+            chat_id=cid,
+            from_message_id=anchor,
+            offset=0,
+            limit=100,
+            only_local=False,
+        )
+        rows = page["messages"]
+        if not rows:
+            return
+        if any(m["chat_id"] != cid for m in rows):
+            raise PermissionError("История содержит другой диалог")
+        fresh = {m["id"]: m for m in rows if not anchor or m["id"] < anchor}
+        if not fresh:
+            # TDLib может вернуть только самый старый якорь. Результат не доказывает полноту.
+            yield [], "boundary"
+            return
+        anchor = min(fresh)
+        items = sorted(fresh.values(), key=lambda m: m["id"], reverse=True)
+        selected = [m for m in items if start <= m["date"] < upper]
+        yield selected, "page"
+        if min(m["date"] for m in items) < start:
+            return
+    raise RuntimeError("Достигнут лимит прохода. Сузьте период")
+
+===== messenger.py =====
+"""Закрытая тестовая сессия. Последовательный доступ к TDLib только для выбранных диалогов."""
+
+import asyncio
+import json
+import os
+import secrets
+import time
+
+from .download import Delivery, serve
+from .errors import ApiError
+from .export import one_off, verify
+from .history import Message, check_chat, disappearing, normalize
+from .journal import archived_page, enrich, fields, retained
+from .local import scratch
+from .media import FIELDS, SAFE_SUFFIXES, permitted
+from .picker import original
+from .presentation import display
+from .storage import Directory, fingerprint
+from .td import TelegramError
+
+TYPES = {
+    "document": ("Document", "document", None),
+    "photo": ("Photo", "photo", {"jpg", "jpeg", "png"}),
+    "video": ("Video", "video", {"mp4"}),
+    "animation": ("Animation", "animation", {"mp4", "gif"}),
+    "audio": ("Audio", "audio", {"mp3", "m4a", "flac"}),
+    "voice": ("VoiceNote", "voice_note", {"ogg", "opus", "oga"}),
+    "round": ("VideoNote", "video_note", {"mp4"}),
+    "sticker": ("Sticker", "sticker", {"webp", "tgs", "webm"}),
+}
+
+
+def outgoing(text, path=None, kind="document", *, live=None):
+    if not isinstance(text, str) or len(text) > (1024 if path else 4096):
+        raise ValueError("Проверьте длину текста")
+    formatted = {"@type": "formattedText", "text": text, "entities": []}
+    if kind == "live_photo":
+        if not path or not live or live.suffix not in (".mp4", ".mov"):
+            raise ApiError("live_pair", "Выберите фотографию и её видео MP4 или MOV.")
+        message = outgoing(text, path, "photo")
+        message["photo"]["video"] = {"@type": "inputFileLocal", "path": str(live)}
+        return message
+    if live:
+        raise ApiError("live_pair", "Вторая часть допустима только для Live Photo.")
+    if not path:
+        if not text.strip():
+            raise ValueError("Пустое сообщение")
+        return {"@type": "inputMessageText", "text": formatted, "clear_draft": False}
+    typ, field, extensions = TYPES[kind]
+    if extensions and path.suffix[1:] not in extensions:
+        raise ValueError("Формат не соответствует типу")
+    if text and kind in ("round", "sticker"):
+        raise ValueError("Кружок и стикер без подписи")
+    obj = {"@type": "input" + typ, field: {"@type": "inputFileLocal", "path": str(path)}}
+    if kind == "document":
+        obj["disable_content_type_detection"] = True
+    result = {"@type": "inputMessage" + typ, field: obj}
+    if text:
+        result["caption"] = formatted
+    return result
+
+
+class Messenger:
+    def __init__(self, client, store, dialogs, directory, allow_send=False):
+        self.api = client
+        self.store = store
+        self.dialogs = dialogs
+        self.dest = Directory(directory, store.plan)
+        self.delivery = Delivery(store.owner, directory)
+        self.allow_send = allow_send
+        self.opened = None
+        self.visible = set()
+        self.archived_ids = set()
+        self.inspected = None
+        self.pending = None
+        self.file = None
+        self.clip = None
+        self.upload_until = 0
+        self.uncertain = False
+        self.readonly = False
+
+    def upload(self, stream, size, ext, primary=None):
+        if not self.allow_send or self.uncertain or self.opened is None or self.pending:
+            raise PermissionError
+        if primary is not None:
+            if (
+                not self.file
+                or self.clip
+                or self.file[0] != primary
+                or self.upload_until <= time.monotonic()
+            ):
+                raise ApiError("live_pair", "Сначала загрузите фотографию в этом чате.", 409)
+            if self.file[1].suffix not in (".jpg", ".jpeg", ".png") or ext.lower() not in (
+                "mp4",
+                "mov",
+            ):
+                raise ApiError(
+                    "live_format", "Для Live Photo нужны JPEG или PNG и видео MP4 или MOV."
+                )
+        if not 0 < size <= 500_000_000 - (self.file[1].stat().st_size if primary else 0):
+            raise ApiError("upload_size", "Размер вложения должен быть от 1 байта до 500 МБ.", 413)
+        if primary is None:
+            self.discard()
+        ext = ext.lower() if ext.lower() in SAFE_SUFFIXES else "bin"
+        token = secrets.token_urlsafe(24)
+        path = self.dest.root / ("upload-" + token + "." + ext)
+        self.store.plan.space(path.parent, size + 65536)
+        try:
+            with path.open("xb") as out:
+                while size:
+                    chunk = stream.read(min(size, 262144))
+                    if not chunk:
+                        raise ValueError("Обрыв загрузки")
+                    self.store.plan.space(path.parent, len(chunk))
+                    out.write(chunk)
+                    size -= len(chunk)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        if primary is None:
+            self.file = (token, path)
+        else:
+            self.clip = (token, path)
+        self.upload_until = time.monotonic() + 600
+        return {"upload": token}
+
+    def discard(self):
+        self.pending = None
+        if self.file and not self.uncertain:
+            self.file[1].unlink(missing_ok=True)
+            self.file = None
+        if self.clip and not self.uncertain:
+            self.clip[1].unlink(missing_ok=True)
+            self.clip = None
+
+    def status(self):
+        q = self.store.status()
+        return {
+            **{k: q[k] for k in ("used", "limit", "percent", "blocked", "warning")},
+            "watch": [r["chat"] for r in q["watch"] if r["chat"] in self.dialogs],
+        }
+
+    def request(self, payload):
+        return asyncio.run(self.dispatch(payload))
+
+    async def dispatch(self, p):
+        action = p["action"]
+        if action == "list":
+            return {
+                "dialogs": [{"id": k, "title": v} for k, v in self.dialogs.items()],
+                "quota": self.status(),
+                "send": self.allow_send and not self.uncertain,
+                "demo": not self.store.owner,
+                "owner": self.store.owner,
+            }
+        cid = p["chat"]
+        if type(cid) is not int or cid not in self.dialogs:
+            raise PermissionError
+        if action == "cancel" and cid == self.opened:
+            self.discard()
+            return {}
+        await check_chat(self.api, cid)
+        if action == "open":
+            self.inspected = None
+            self.archived_ids.clear()
+            if self.opened != cid:
+                self.discard()
+                if self.opened is not None:
+                    await self.api.call("closeChat", chat_id=self.opened)
+                self.opened = None
+                self.visible.clear()
+                await self.api.call("openChat", chat_id=cid)
+                self.opened = cid
+            return await self.history(cid, {})
+        if self.opened != cid:
+            raise PermissionError
+        if action == "history":
+            return await self.history(cid, p)
+        if action == "read":
+            ids = p["ids"]
+            if (
+                not isinstance(ids, list)
+                or not 1 <= len(ids) <= 50
+                or any(type(i) is not int or i not in self.visible for i in ids)
+            ):
+                raise PermissionError
+            await self.api.call(
+                "viewMessages",
+                chat_id=cid,
+                message_ids=ids,
+                source={"@type": "messageSourceChatHistory"},
+                force_read=False,
+            )
+            return {}
+        if action == "watch":
+            if type(p["enabled"]) is not bool:
+                raise ValueError
+            if (
+                p["enabled"]
+                and cid not in self.status()["watch"]
+                and len(self.store.status()["watch"]) >= 5
+            ):
+                raise ValueError("Все места заняты")
+            self.store.choose(cid, p["enabled"])
+            return self.status()
+        if action == "export":
+            ids = p["ids"]
+            if not isinstance(ids, list) or any(
+                type(i) is not int or i not in self.visible for i in ids
+            ):
+                raise PermissionError
+            single = p["format"] == "media" and len(ids) == 1
+            destination = self.dest if single else getattr(self, "vault", self.dest)
+            result = await one_off(
+                self.api, self.store, destination, cid, ids=ids, mode=p["format"], retryable=False
+            )
+            path = destination.path(result["name"])
+            if p["format"] == "media":
+                if not result["media_bytes"]:
+                    if destination is self.dest:
+                        path.unlink()
+                    raise ValueError("Нет файлов")
+                if len(ids) == 1:
+                    packed = path
+                    path = original(path, self.store.plan)
+                    if path == packed and hasattr(self, "vault"):
+                        # Live Photo содержит два оригинала. Бета оставляет их в одном управляемом ZIP.
+                        with path.open("rb") as stream:
+                            digest, size = fingerprint(stream)
+                        meta = verify(destination, path.name, (digest, size))
+                        if meta["owner"] != self.store.owner or meta["chat"] != cid:
+                            raise PermissionError
+                        target = self.vault.path(path.name)
+                        with self.store.tx() as db:
+                            self.vault.register(db, path.name, digest, size, [cid])
+                            os.replace(path, target)
+                        path = target
+            return {
+                "file": self.delivery.issue(self.store.owner, path),
+                "skipped": result["skipped"],
+                "missing": len(result["missing"]),
+            }
+        if not self.allow_send or self.uncertain:
+            raise PermissionError
+        if action == "typing":
+            await self.api.call("sendChatAction", chat_id=cid, action={"@type": "chatActionTyping"})
+            return {}
+        if action == "prepare":
+            reply = p.get("reply")
+            if reply is not None and (type(reply) is not int or reply not in self.visible):
+                raise PermissionError
+            if (self.file[0] if self.file else None) != p.get("upload"):
+                raise PermissionError
+            if (self.clip[0] if self.clip else None) != p.get("live_upload"):
+                raise PermissionError
+            if self.file and self.upload_until <= time.monotonic():
+                self.discard()
+                raise ApiError("upload_expired", "Загрузите вложение заново.", 409)
+            content = outgoing(
+                p["text"],
+                self.file[1] if self.file else None,
+                p.get("kind", "document"),
+                live=self.clip[1] if self.clip else None,
+            )
+            token = secrets.token_urlsafe(32)
+            self.pending = (token, time.monotonic() + 60, cid, reply, content)
+            return {
+                "token": token,
+                "title": self.dialogs[cid],
+                "chat": cid,
+                "reply": reply,
+                "text": p["text"],
+                "type": content["@type"],
+                "bytes": sum(item[1].stat().st_size for item in (self.file, self.clip) if item),
+            }
+        if action != "confirm" or not self.pending:
+            raise PermissionError
+        token, until, target, reply, content = self.pending
+        if (
+            cid != target
+            or time.monotonic() >= until
+            or not secrets.compare_digest(token, p["token"])
+        ):
+            raise PermissionError
+        self.pending = None
+        args = dict(chat_id=cid, input_message_content=content)
+        if reply is not None:
+            raw = await self.api.call("getMessage", chat_id=cid, message_id=reply)
+            if raw["id"] != reply or raw["chat_id"] != cid or not await permitted(self.api, raw):
+                raise PermissionError
+            args["reply_to"] = {"@type": "inputMessageReplyToMessage", "message_id": reply}
+        return await self.send(args)
+
+    async def send(self, args):
+        # При потере ответа не повторять отправку. TDLib может ещё читать файл.
+        self.uncertain = True
+        previous = self.api.handler
+        results = {}
+
+        async def receive(update):
+            if previous:
+                await previous(update)
+            if (
+                update["@type"] in ("updateMessageSendSucceeded", "updateMessageSendFailed")
+                and update["message"]["chat_id"] == self.opened
+            ):
+                results[update["old_message_id"]] = update["@type"]
+
+        self.api.handler = receive
+        try:
+            msg = await self.api.call("sendMessage", **args)
+            if msg.get("chat_id") != self.opened:
+                raise RuntimeError("Не подтверждён получатель")
+            state = (msg.get("sending_state") or {}).get("@type")
+            if state == "messageSendingStatePending":
+                end = time.monotonic() + 40
+                while msg["id"] not in results and time.monotonic() < end:
+                    await self.api.poll()
+                state = results.get(msg["id"], "unknown")
+            if state not in (
+                None,
+                "updateMessageSendSucceeded",
+                "updateMessageSendFailed",
+                "messageSendingStateFailed",
+            ):
+                return {"state": "unknown"}
+            self.uncertain = False
+            self.discard()
+            return {"state": "sent" if state in (None, "updateMessageSendSucceeded") else "failed"}
+        finally:
+            self.api.handler = previous
+
+    async def history(self, cid, p):
+        before = p.get("before", 0)
+        query = p.get("query", "")
+        if (
+            type(before) is not int
+            or not 0 <= before < 2**53
+            or not isinstance(query, str)
+            or len(query) > 200
+        ):
+            raise ValueError
+        archived = p.get("archive") is True
+        selected = cid in self.status()["watch"]
+        saved = {}
+        copies = {}
+        missing = set()
+        if archived:
+            heads = archived_page(self.store, cid, before, query, 30)
+            raw = []
+            for h in heads:
+                mid = h["mid"]
+                if h["status"] == "retained":
+                    if retained(self.store, cid, mid):
+                        copies[mid] = fields(Message(**json.loads(h["body"]))) | {
+                            "retained": True,
+                            "live": False,
+                        }
+                    continue
+                try:
+                    current = await self.api.call("getMessage", chat_id=cid, message_id=mid)
+                except TelegramError as error:
+                    if error.code not in (400, 404):
+                        raise
+                    missing.add(mid)
+                    continue
+                if current["id"] != mid:
+                    raise PermissionError
+                saved[mid] = json.loads(h["body"])
+                raw.append(current)
+        else:
+            args = dict(chat_id=cid, from_message_id=before, offset=0, limit=30)
+            if query:
+                page = await self.api.call("searchChatMessages", query=query, **args)
+            else:
+                page = await self.api.call("getChatHistory", only_local=False, **args)
+            raw = page["messages"]
+        rows = {mid: {"restricted": True, "temporary": False} for mid in missing}
+        rows.update(copies)
+        cursor = min(rows, default=0)
+        for item in raw:
+            if item["chat_id"] != cid:
+                raise PermissionError
+            mid = item["id"]
+            if before and mid >= before:
+                continue
+            cursor = min(mid, cursor or mid)
+            m = normalize(item)
+            if not m or not await permitted(self.api, item):
+                if selected and not self.readonly and disappearing(item):
+                    self.store.apply(
+                        {
+                            "@type": "updateMessageEphemeralContent",
+                            "chat_id": cid,
+                            "message_id": mid,
+                        }
+                    )
+                rows[mid] = {"restricted": True, "temporary": disappearing(item)}
+                if (
+                    self.store.managed
+                    and not disappearing(item)
+                    and item.get("can_be_saved") is True
+                    and item["content"]["@type"] not in FIELDS
+                    and item["content"]["@type"] not in ("messagePhoto", "messageText")
+                ):
+                    # TODO: отдельные представления для иных типов содержимого TDLib.
+                    rows[mid].update(
+                        reason="unsupported_content",
+                        status="todo",
+                        message="Этот тип сообщения пока не поддерживается.",
+                    )
+                continue
+            if archived and (saved[mid]["text"] != m.text or saved[mid]["kind"] != m.kind):
+                rows[mid] = {"restricted": True, "temporary": False}
+                continue
+            if selected and not archived and not self.readonly:
+                self.store.apply(
+                    {"@type": "updateNewMessage", "message": item}, True, verified=True
+                )
+            rows[mid] = dict(
+                id=mid,
+                text=saved[mid]["text"] if archived else m.text,
+                kind=m.kind,
+                live=bool(m.kind == "messagePhoto" and item["content"].get("video")),
+                date=m.sent,
+                out=m.outgoing,
+                **display(m),
+            )
+        if self.store.managed:
+            for mid in missing:
+                rows[mid].update(
+                    reason="message_missing",
+                    message="Оригинал недоступен. Подтверждённой копии нет.",
+                )
+            for mid in list(copies):
+                if not retained(self.store, cid, mid):
+                    rows.pop(mid, None)
+            enrich(self.store, cid, rows)
+        self.visible = {
+            i for i, r in rows.items() if not r.get("restricted") and not r.get("retained")
+        }
+        self.archived_ids = set(copies).intersection(rows) if archived else set()
+        return {"rows": [rows[i] for i in sorted(rows)], "before": cursor, "quota": self.status()}
+
+
+async def launch_messenger(args, store, client):
+    if not 1 <= args.seconds <= 1800 or not 1 <= len(args.chats) <= 20:
+        raise ValueError("До 20 тестовых чатов и 1800 секунд")
+    dialogs = {}
+    for cid in dict.fromkeys(args.chats):
+        chat = await check_chat(client, cid)
+        dialogs[cid] = chat.get("title") or str(cid)
+    with scratch(store.root, "messenger") as tmp:
+        app = Messenger(client, store, dialogs, tmp, args.allow_send)
+        try:
+            with serve(app.delivery, args.cert, args.key, app.request, messenger=app):
+                print(app.delivery.origin + "/#" + app.delivery.access, flush=True)
+                await asyncio.sleep(args.seconds)
+        finally:
+            if store.owner and app.uncertain:
+                await client.close()
+
+===== library.py =====
+"""Разрешённые оригиналы из архива и временный кэш сообщений по ссылке."""
+
+import asyncio
+import json
+import os
+import re
+import secrets
+from contextlib import contextmanager
+from pathlib import Path
+from typing import NamedTuple
+from urllib.parse import urlsplit
+
+from .accounts import integer
+from .convert import convert
+from .errors import ApiError
+from .history import ProtectedChat, active_member, check_chat
+from .journal import retained
+from .local import scratch
+from .media import attachment, permitted, resolve_link, stage
+from .storage import fingerprint
+from .td import TelegramError
+
+TTL = 300
+
+
+class MediaKey(NamedTuple):
+    chat: int
+    mid: int
+    live: bool
+    edit_date: int
+    kind: str
+    file_id: int
+    remote_id: str | None
+    size: int
+    extension: str
+
+
+def _scope(portal, token, app, cid, local_mid=None):
+    if portal.current(token) is not app:
+        raise ApiError("session_changed", "Откройте диалог в действующем профиле", 403)
+    portal.check_scope(app, cid)
+    if cid in getattr(app.api, "denied_chats", ()):
+        raise ApiError("chat_restricted", "Доступ к чату изменился", 403)
+    if local_mid is not None and getattr(app, "inspected", None) == (cid, local_mid):
+        return
+    if app.opened != cid or (
+        local_mid is not None
+        and local_mid not in app.visible
+        and local_mid not in getattr(app, "archived_ids", ())
+    ):
+        raise ApiError("not_visible", "Сначала откройте нужный диалог и сообщение", 403)
+
+
+def _revoke(portal, app, cid):
+    """Запрет, полученный в ответ на запрос, действует и на предыдущие ссылки."""
+    for view in list(portal.views.values()):
+        if view.store is not app.store:
+            continue
+        for ticket, subject in list(view.trusted_download.items()):
+            if subject == cid or isinstance(subject, tuple) and cid in subject:
+                view.delivery.tickets.pop(ticket, None)
+                view.trusted_download.pop(ticket, None)
+
+
+@contextmanager
+def _guard(api, cid, mid):
+    """Запрещаем выдачу при отзыве, даже если на запрос пришёл устаревший ответ."""
+    previous = api.handler
+    changed = False
+
+    async def accept(update):
+        nonlocal changed
+        if update.get("chat_id") == cid:
+            typ = update["@type"]
+            if (
+                typ in ("updateChatHasProtectedContent", "updateChatMessageAutoDeleteTime")
+                or typ == "updateDeleteMessages"
+                and not update.get("from_cache")
+                and mid in update["message_ids"]
+                or typ
+                in ("updateMessageEphemeralContent", "updateMessageContent", "updateMessageEdited")
+                and update.get("message_id") == mid
+            ):
+                changed = True
+        if previous:
+            await previous(update)
+
+    def check():
+        if changed:
+            raise ApiError("media_changed", "Условия выдачи изменились", 409)
+
+    api.handler = accept
+    try:
+        yield check
+    finally:
+        api.handler = previous
+
+
+async def _access(app, cid):
+    owner = app.store.owner
+    if (await app.api.call("getMe"))["id"] != owner:
+        raise ApiError("session_changed", "Сессия Telegram другого профиля", 403)
+    await check_chat(app.api, cid)
+    if cid < 0:
+        member = await app.api.call(
+            "getChatMember", chat_id=cid, member_id={"@type": "messageSenderUser", "user_id": owner}
+        )
+        status = member.get("status", {})
+        identity = member.get("member_id", {})
+        if identity.get("user_id") != owner or not active_member(status):
+            raise ApiError("membership_required", "Нет действующего членства в чате", 403)
+
+
+async def _message(app, cid, mid, live):
+    raw = await app.api.call("getMessage", chat_id=cid, message_id=mid)
+    if (raw.get("chat_id"), raw.get("id")) != (cid, mid) or not await permitted(
+        app.api, raw, linked=True
+    ):
+        raise ApiError("media_restricted", "Telegram не разрешает сохранить это сообщение", 403)
+    content = raw["content"]
+    has_live = content["@type"] == "messagePhoto" and bool(content.get("video"))
+    if live and not has_live:
+        raise ApiError("no_live_video", "Вторая часть Live Photo недоступна", 404)
+    info = attachment({"@type": "messageVideo", "video": content["video"]} if live else content)
+    if not info:
+        raise ApiError("no_attachment", "У сообщения нет поддерживаемого вложения", 404)
+    file, ext = info
+    size = file.get("size", 0)
+    if not isinstance(size, int) or size <= 0:
+        raise ApiError("media_size_unknown", "Telegram не сообщил размер файла", 409)
+    # Состояние кэша TDLib во время загрузки меняется и в идентификатор не входит.
+    identity = MediaKey(
+        cid,
+        mid,
+        live,
+        raw.get("edit_date", 0),
+        content["@type"],
+        file["id"],
+        file.get("remote", {}).get("unique_id"),
+        size,
+        ext,
+    )
+    return raw, identity, has_live
+
+
+def _archive(store, cid, mid, live, raw):
+    with store.tx() as db:
+        if (
+            raw
+            and db.execute(
+                "SELECT 1 FROM heads WHERE chat=? AND mid=? AND status!='visible'", (cid, mid)
+            ).fetchone()
+        ):
+            raise ApiError("media_restricted", "Исходное сообщение уже недоступно", 403)
+        row = db.execute(
+            """SELECT a.name,a.size,a.digest,e.body,h.edited,
+             EXISTS(SELECT 1 FROM assets v WHERE v.chat=a.chat AND v.mid=a.mid AND v.part='live_asset') AS live
+             FROM assets a JOIN heads h USING(chat,mid) JOIN events e ON e.seq=h.seq
+             WHERE a.chat=? AND a.mid=? AND a.part=? AND h.status=?""",
+            (cid, mid, "live_asset" if live else "asset", "visible" if raw else "retained"),
+        ).fetchone()
+    if not row:
+        return None
+    data = json.loads(row["body"])
+    if raw and (data["kind"], data["sent"], row["edited"], data["text"]) != (
+        raw["content"]["@type"],
+        raw["date"],
+        raw.get("edit_date", 0),
+        (raw["content"].get("caption") or {}).get("text", ""),
+    ):
+        raise ApiError("media_changed", "Сообщение изменилось, обновите историю", 409)
+    return (
+        store.asset_path(row["name"]),
+        row["size"],
+        row["digest"],
+        data["kind"],
+        bool(row["live"]),
+    )
+
+
+def _budget(portal, app, extra):
+    # Все выдачи одного владельца сериализованы блокировкой профиля и portal.heavy.
+    # Не расходуем постоянную квоту сообщений и не оставляем запись о ссылке.
+    views = list(portal.views.values()) + list(portal.retired)
+    folders = {v.dest.root for v in views if v.store.owner == app.store.owner}
+    pending = 0
+    for folder in folders:
+        for path in folder.glob("link-*"):
+            try:
+                if path.is_file() and not path.is_symlink():
+                    pending += path.stat().st_size
+            except FileNotFoundError:
+                continue
+    with app.store.tx() as db:
+        q = app.store.quota(db)
+    if q["used"] + pending + extra > q["limit"]:
+        raise ApiError("media_quota", "Для кэша недостаточно свободной квоты профиля", 409)
+
+
+def _cached(app, key):
+    path = app.cache.get(key)
+    if path and any(
+        item[0] == path and app.delivery.find(url)
+        for url, item in list(app.delivery.tickets.items())
+    ):
+        return path
+    return None
+
+
+def _signature(path):
+    if path.is_symlink():
+        raise PermissionError
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _digest(path):
+    with path.open("rb") as stream:
+        return fingerprint(stream)
+
+
+def _preview(path, folder, plan):
+    # Конвертер пишет рядом с входным файлом. Архив никогда не содержит превью.
+    source = path
+    try:
+        if path.parent != folder:
+            plan.space(folder, path.stat().st_size + 40_000_000)
+            source = folder / ("input" + path.suffix)
+            with path.open("rb") as inp, source.open("xb") as out:
+                while block := inp.read(256 * 1024):
+                    plan.space(folder, len(block))
+                    out.write(block)
+        result = convert(source, plan)
+        return result if result != source else None
+    except OSError:
+        return None
+
+
+async def media_request(portal, token, app, p):
+    """Вызывается при удерживаемой блокировке владельца после проверки области."""
+    cid = p["chat"]
+    linked = p["action"] == "link_media"
+    live = p.get("live", False)
+    preview = p.get("preview", False)
+    if type(live) is not bool or type(preview) is not bool:
+        raise ApiError("invalid_part", "Проверьте выбранное вложение")
+    mid = None if linked else integer(p["mid"], 1, 2**53 - 1)
+    _scope(portal, token, app, cid, mid)
+    if linked:
+        if app.readonly or app.actor != app.store.owner:
+            raise ApiError("owner_required", "Загрузить файл по ссылке может только владелец", 403)
+        url = p.get("url")
+        if not isinstance(url, str) or not 1 <= len(url) <= 2048 or any(c.isspace() for c in url):
+            raise ApiError("invalid_link", "Вставьте прямую ссылку на сообщение t.me")
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc.lower() != "t.me"
+            or not re.fullmatch(r"/(?:c/[0-9]+|[a-zA-Z0-9_]+)/(?:[0-9]+/)?[0-9]+/?", parsed.path)
+        ):
+            raise ApiError("invalid_link", "Нужна HTTPS-ссылка t.me на сообщение")
+    try:
+        with portal.heavy:
+            await _access(app, cid)
+            if linked:
+                try:
+                    mid = await resolve_link(app.api, cid, url)
+                except PermissionError as error:
+                    raise ApiError(
+                        "link_unavailable", "Сообщение недоступно или относится к другому чату", 403
+                    ) from error
+            with _guard(app.api, cid, mid) as check:
+                return await _issue(portal, token, app, cid, mid, live, linked, preview, check)
+    except ApiError as error:
+        if error.code in (
+            "membership_required",
+            "media_restricted",
+            "media_changed",
+            "media_corrupt",
+            "chat_restricted",
+        ):
+            _revoke(portal, app, cid)
+        raise
+    except ProtectedChat:
+        _revoke(portal, app, cid)
+        raise
+    except TelegramError as error:
+        if error.code not in (400, 403, 404) or error.delay:
+            raise
+        _revoke(portal, app, cid)
+        raise ApiError(
+            "media_unavailable", "Сообщение или вложение недоступно в Telegram", 403
+        ) from error
+    except FileNotFoundError as error:
+        raise ApiError("local_missing", "Сохранённый файл недоступен", 404) from error
+
+
+async def _issue(portal, token, app, cid, mid, live, linked, preview, check):
+    saved = not linked and retained(app.store, cid, mid)
+    raw = key = None
+    if not saved:
+        raw, key, has_live = await _message(app, cid, mid, live)
+        size = key.size
+        kind = key.kind
+    asset = _archive(app.store, cid, mid, live, raw)
+    if not asset and not linked:
+        raise ApiError("local_missing", "Вложение ещё не сохранено в архиве", 404)
+    cached = expected = None
+    if not asset:
+        for cache_key in app.cache:
+            if cache_key[:2] == ("link", key) and (cached := _cached(app, cache_key)):
+                expected = cache_key[2]
+                break
+    _scope(portal, token, app, cid, None if linked else mid)
+    check()
+    with scratch(app.dest.root, "stage") as tmp:
+        if asset:
+            path, stored_size, expected, kind, has_live = asset
+            if not saved and size != stored_size:
+                raise ApiError("media_changed", "Размер вложения изменился", 409)
+            size = stored_size
+        elif cached:
+            path = cached
+        else:
+            _budget(portal, app, size)
+            path, reason = await stage(app.api, app.store, raw, Path(tmp), live=live)
+            if not path:
+                raise ApiError(
+                    "media_" + reason, "Не удалось получить полный файл из Telegram", 409
+                )
+            expected = None
+        signature = _signature(path)
+        digest, actual = await asyncio.to_thread(_digest, path)
+        if size != actual or (expected and digest != expected):
+            raise ApiError("media_corrupt", "Не совпадают размер или SHA-256 вложения", 409)
+        preview_path = None
+        preview_status = "original"
+        preview_key = ("converted", cid, mid, digest)
+        if (
+            preview
+            and kind in ("messageSticker", "messageAudio", "messageVoiceNote")
+            and path.suffix in (".tgs", ".ogg", ".oga", ".opus")
+        ):
+            preview_path = _cached(app, preview_key)
+            if not preview_path:
+                preview_path = await asyncio.to_thread(_preview, path, Path(tmp), app.store.plan)
+            preview_status = "converted" if preview_path else "unavailable"
+        await _access(app, cid)
+        current = after = None
+        if saved:
+            if not retained(app.store, cid, mid):
+                raise ApiError("media_restricted", "Разрешение на локальную копию отозвано", 403)
+        else:
+            current, after, _ = await _message(app, cid, mid, live)
+        _scope(portal, token, app, cid, None if linked else mid)
+        check()
+        if (
+            key != after
+            or _archive(app.store, cid, mid, live, current) != asset
+            or signature != _signature(path)
+        ):
+            raise ApiError("media_changed", "Вложение изменилось во время проверки", 409)
+        if not asset and not cached:
+            _budget(portal, app, size)
+            target = app.dest.root / ("link-" + secrets.token_hex(16) + path.suffix)
+            os.replace(path, target)
+            path = target
+            app.cache[("link", key, digest)] = path
+        if preview_path and preview_path.parent != app.dest.root:
+            target = app.dest.root / ("converted-" + secrets.token_hex(16) + preview_path.suffix)
+            os.replace(preview_path, target)
+            preview_path = target
+            app.cache[preview_key] = target
+
+        def ticket(source):
+            file = app.delivery.issue(app.store.owner, source, TTL)
+            app.trusted_download[file["url"].removeprefix(portal.origin)] = cid
+            return file
+
+        return dict(
+            file=ticket(path),
+            preview=ticket(preview_path) if preview_path else None,
+            preview_status=preview_status,
+            kind=kind,
+            retained=saved,
+            live_available=has_live,
+            source="archive" if asset else "cache",
+            size=size,
+            sha256=digest,
+            expires_in=TTL,
+        )
+
+===== capture.py =====
+"""Очередь вложений закрытой беты. Обработчик update не вызывает TDLib повторно."""
+
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from .history import ProtectedChat, check_chat, normalize
+from .local import scratch
+from .media import attachment, permitted, stage
+from .storage import fingerprint
+
+
+def enable(store):
+    store.managed = True
+    store.media.mkdir(exist_ok=True, mode=0o700)
+    # Восстанавливаем незавершённые переносы, не затрагивая посторонние файлы.
+    with store.tx() as db:
+        db.execute("""INSERT OR IGNORE INTO garbage SELECT name FROM incoming
+           WHERE name NOT IN (SELECT name FROM assets)""")
+        db.execute("DELETE FROM incoming")
+
+
+def allowed(portal, uid, cid):
+    if cid not in portal.roster.scopes[uid]:
+        raise PermissionError
+    portal.gate.active(uid)
+    if cid > 0:
+        portal.gate.active(cid)
+
+
+def fits(store, db, cid, size):
+    q = store.quota(db)
+    if q["used"] + size <= q["limit"]:
+        return True
+    db.execute("UPDATE profile SET blocked=1")
+    db.execute("UPDATE watch SET gap='quota' WHERE chat=?", (cid,))
+    return False
+
+
+async def capture(portal, uid):
+    """Один элемент за проход, под блокировками профиля и тяжёлых операций."""
+    api, store = portal.profiles[uid]
+    with store.tx() as db:
+        row = db.execute(
+            """SELECT p.chat,p.mid,h.seq,e.body FROM pending_media p
+            JOIN heads h USING(chat,mid) JOIN events e ON e.seq=h.seq
+            JOIN watch w ON w.chat=p.chat
+            WHERE h.status='visible' AND p.retry<=? AND
+            json_extract(CAST(e.body AS TEXT),'$.sent')>=w.since
+            ORDER BY p.retry,h.seq LIMIT 1""",
+            (int(time.time()),),
+        ).fetchone()
+        if not row and store.retained_chats:
+            row = db.execute(
+                """SELECT a.chat,a.mid,h.seq,e.body FROM approved_copies a
+                 JOIN heads h USING(chat,mid) JOIN events e ON e.seq=h.seq JOIN watch w ON w.chat=a.chat
+                 WHERE a.verified=0 AND a.retry<=? AND h.status='visible'
+                 AND json_extract(CAST(e.body AS TEXT),'$.kind')='messageText'
+                 AND json_extract(CAST(e.body AS TEXT),'$.sent')>=w.since
+                 ORDER BY a.retry,h.seq LIMIT 1""",
+                (int(time.time()),),
+            ).fetchone()
+        if not row:
+            return False
+        cid, mid, seq, body = row
+        db.execute(
+            "UPDATE approved_copies SET retry=? WHERE chat=? AND mid=?",
+            (int(time.time()) + 60, cid, mid),
+        )
+        db.execute(
+            "UPDATE pending_media SET retry=? WHERE chat=? AND mid=?",
+            (int(time.time()) + 60, cid, mid),
+        )
+    allowed(portal, uid, cid)
+    try:
+        await check_chat(api, cid)
+        raw = await api.call("getMessage", chat_id=cid, message_id=mid)
+        if (raw["chat_id"], raw["id"]) != (cid, mid):
+            raise PermissionError
+        if not await permitted(api, raw):
+            store.apply(
+                {"@type": "updateMessageEphemeralContent", "chat_id": cid, "message_id": mid}
+            )
+            return False
+        m = normalize(raw)
+        saved = json.loads(body)
+        if (m.kind, m.text, m.sent) != (saved["kind"], saved["text"], saved["sent"]):
+            store.apply({"@type": "updateNewMessage", "message": raw}, verified=True)
+            return False
+        if cid in store.retained_chats:
+            with store.tx() as db:
+                db.execute(
+                    """UPDATE approved_copies SET verified=1 WHERE chat=? AND mid=?
+                AND EXISTS (SELECT 1 FROM heads WHERE chat=? AND mid=? AND seq=? AND status='visible')""",
+                    (cid, mid, cid, mid, seq),
+                )
+        if m.kind == "messageText":
+            return True
+        content = raw["content"]
+        parts = {"asset": attachment(content)}
+        if m.kind == "messagePhoto" and content.get("video"):
+            parts["live_asset"] = attachment({"@type": "messageVideo", "video": content["video"]})
+        if any(not info or info[0].get("size", 0) <= 0 for info in parts.values()):
+            return False
+        size = sum(info[0]["size"] for info in parts.values())
+        with store.tx() as db:
+            if not fits(store, db, cid, size):
+                return False
+        store.plan.space(
+            store.root, size + max(info[0]["size"] for info in parts.values()) + 131072
+        )
+        with scratch(store.root, "stage") as tmp:
+            files = []
+            for key in parts:
+                source, _ = await stage(api, store, raw, Path(tmp), live=key == "live_asset")
+                if not source:
+                    return False
+                with source.open("rb+") as stream:
+                    os.fsync(stream.fileno())
+                    digest, length = await asyncio.to_thread(fingerprint, stream)
+                if length != parts[key][0]["size"]:
+                    return False
+                files.append((source, key, uuid4().hex + source.suffix, length, digest))
+            await check_chat(api, cid)
+            if not await permitted(api, raw):
+                store.apply(
+                    {"@type": "updateMessageEphemeralContent", "chat_id": cid, "message_id": mid}
+                )
+                return False
+            allowed(portal, uid, cid)
+            with store.tx() as db:
+                if not db.execute(
+                    """SELECT 1 FROM heads h JOIN watch w USING(chat)
+                  JOIN pending_media p USING(chat,mid)
+                  WHERE h.chat=? AND h.mid=? AND h.seq=? AND w.since<=?""",
+                    (cid, mid, seq, m.sent),
+                ).fetchone():
+                    return False
+                if not fits(store, db, cid, sum(f[3] for f in files)):
+                    return False
+                store.plan.space(store.root, 131072)
+                for _, _, name, _, _ in files:
+                    if store.asset_path(name).exists():
+                        raise FileExistsError(name)
+                    db.execute("INSERT INTO incoming VALUES(?)", (name,))
+                # Удерживается блокировка профиля. При сбое журнал останется до запуска.
+                db.commit()
+                db.execute("BEGIN IMMEDIATE")
+                for source, key, name, length, digest in files:
+                    os.replace(source, store.asset_path(name))
+                    db.execute("DELETE FROM incoming WHERE name=?", (name,))
+                    db.execute(
+                        "INSERT INTO assets VALUES(?,?,?,?,?,?)",
+                        (cid, mid, key, name, length, digest),
+                    )
+                db.execute("DELETE FROM pending_media WHERE chat=? AND mid=?", (cid, mid))
+                db.execute("UPDATE profile SET generation=generation+1")
+            return True
+    except ProtectedChat:
+        with store.tx() as db:
+            store.purge_chat(db, cid)
+        return False

@@ -71,10 +71,8 @@ async def check_chat(client, cid, *, linked=False):
         else:
             raise PermissionError("Диалог не найден в доступных списках") from error
         chat = await client.call("getChat", chat_id=cid)
-    if chat["id"] == cid and (
-        chat.get("has_protected_content") or chat.get("message_auto_delete_time")
-    ):
-        raise ProtectedChat("Диалог защищён или настроено автоудаление")
+    if chat.get("id") == cid:
+        return chat
     typ = chat.get("type", {})
     group_ok = cid in getattr(client, "approved_groups", ()) and (
         typ.get("@type") == "chatTypeBasicGroup" or typ.get("@type") == "chatTypeSupergroup"

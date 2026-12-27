@@ -127,6 +127,6 @@ class Gate:
 
     def subject(self, token, subject):
         viewer = self.viewer(token)
-        if viewer != subject and (viewer != self.roster.admin or not self.roster.developer_mode):
+        if viewer != subject and viewer != self.roster.admin:
             raise PermissionError
         return self.active(subject)

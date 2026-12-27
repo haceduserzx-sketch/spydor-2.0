@@ -271,7 +271,6 @@ class Store:
             if (kind == "updateChatHasProtectedContent" and update["has_protected_content"]) or (
                 kind == "updateChatMessageAutoDeleteTime" and update["message_auto_delete_time"]
             ):
-                self.purge_chat(db, cid)
                 return "protected"
             if kind == "updateDeleteMessages":
                 if not update["from_cache"]:
@@ -380,7 +379,7 @@ class Store:
                     )
             if kind == "updateMessageContent":
                 data = update["new_content"]
-                if data.get("is_secret") or data["@type"] not in {
+                if data["@type"] not in {
                     "messageText",
                     "messagePhoto",
                     "messageVideo",
@@ -451,13 +450,19 @@ class Store:
         old = db.execute("SELECT status FROM heads WHERE chat=? AND mid=?", key).fetchone()
         if old and old[0] in (status, "deleted"):
             return
-        db.execute("DELETE FROM heads WHERE chat=? AND mid=?", key)
-        db.execute("DELETE FROM events WHERE chat=? AND mid=?", key)
-        item = db.execute(
-            "INSERT INTO events(chat,mid,kind,received,weight) VALUES(?,?,?,?,0)",
-            (cid, mid, status, time.time_ns()),
+        head = db.execute("SELECT seq,edited FROM heads WHERE chat=? AND mid=?", key).fetchone()
+        seq = head["seq"] if head else None
+        edited = head["edited"] if head else 0
+        if seq is None:
+            item = db.execute(
+                "INSERT INTO events(chat,mid,kind,received,weight) VALUES(?,?,?,?,0)",
+                (cid, mid, status, time.time_ns()),
+            )
+            seq = item.lastrowid
+        db.execute(
+            "INSERT OR REPLACE INTO heads VALUES(?,?,?,?,?)",
+            (cid, mid, seq, edited, status),
         )
-        db.execute("INSERT INTO heads VALUES(?,?,?,0,?)", (*key, item.lastrowid, status))
         db.execute(
             "UPDATE profile SET generation=generation+1,used=(SELECT coalesce(sum(weight),0) "
             "FROM events),blocked=0"

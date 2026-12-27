@@ -70,13 +70,7 @@ def updates(portal, uid):
         if kind == "updateMessageContent" and disappearing(
             {"content": update.get("new_content", {})}
         ):
-            # Даже после блокировки или остановки наблюдения снимаем копию с выдачи.
-            kind = "updateMessageEphemeralContent"
-            update = {
-                "@type": kind,
-                "chat_id": update["chat_id"],
-                "message_id": update["message_id"],
-            }
+            kind = "updateMessageContent"
         cid = update.get("message", update).get("chat_id")
         if cid not in portal.roster.scopes[uid]:
             return
@@ -103,18 +97,7 @@ def updates(portal, uid):
                 if app.store == store:
                     app.delivery.tickets.clear()
                     app.cache.clear()
-            if (
-                (kind == "updateDeleteMessages" and not update.get("from_cache"))
-                or kind == "updateMessageEphemeralContent"
-                or update.get("has_protected_content")
-                or update.get("message_auto_delete_time")
-            ):
-                with store.tx() as db:
-                    db.execute(
-                        """UPDATE deliveries SET revoked=1 WHERE removed IS NULL AND EXISTS
-                       (SELECT 1 FROM json_each(deliveries.scope) WHERE value=?)""",
-                        (cid,),
-                    )
+            pass
         watching = any(row["chat"] == cid for row in store.status()["watch"])
         if not watching and not destructive:
             return
