@@ -26,6 +26,8 @@ from .media import permitted, stage, sticker_thumbnail
 from .messenger import Messenger
 from .presentation import comparison
 from .search import search
+from .stars import ACTIONS as BILLING_ACTIONS
+from .stars import Billing
 from .storage import Vault
 
 
@@ -37,6 +39,7 @@ class Portal:
             raise ValueError("Ожидается отдельный профиль каждого участника")
         self.roster = roster
         self.accounts = {k: Account(s) for k, (_, s) in profiles.items()}
+        self.billing = Billing(self.accounts, roster.admin)
         self.gate = Gate(roster, self.accounts, token)
         self.profiles = profiles
         self.locks = {k: threading.RLock() for k in profiles}
@@ -91,6 +94,7 @@ class Portal:
         for uid, vault in self.vaults.items():
             if self.locks[uid].acquire(False):
                 try:
+                    self.billing.tick(uid)
                     vault.expire()
                 except (OSError, sqlite3.Error):
                     # Отказ диска не должен останавливать уборку других профилей.
@@ -449,6 +453,9 @@ class Portal:
                         if chat["type"].get("is_channel")
                         else "group",
                         retained_allowed=cid in app.store.retained_chats,
+                        unread=chat.get("unread_count", 0),
+                        read_until=chat.get("last_read_outbox_message_id", 0),
+                        muted=bool((chat.get("notification_settings") or {}).get("mute_for")),
                         title=prefs_row.get("title") or title,
                         original=title,
                         hidden=bool(prefs_row.get("hidden")) and not app.readonly,
@@ -477,6 +484,8 @@ class Portal:
             )
         if op == "profile":
             return acc.summary() | {
+                "provider": self.billing.provider,
+                "recurring_stars": app.store.plan.month_stars,
                 "receipts": self.current_receipts(app),
                 "disk": app.store.disk(app.dest.root),
             }
@@ -537,15 +546,8 @@ class Portal:
         if op == "refer":
             acc.referral(self.accounts[integer(p["inviter"], 1, 2**53 - 1)])
             return acc.summary()
-        if op == "quote":
-            return acc.quote(p["product"])
-        if op == "checkout":
-            if acc.checkout(p):
-                admin = self.accounts[self.roster.admin]
-                if admin.state()["payment_notice"]:
-                    with admin.store.tx() as db:
-                        notice(db, f"Тестовая покупка · {uid} · {p['stars']} XTR")
-            return acc.summary()
+        if op in BILLING_ACTIONS:
+            return self.billing.request(uid, p)
         if op in ("unhide_all", "forget_all"):
             return await self.archive(app, p)
         if op == "retry":
@@ -668,9 +670,24 @@ class Portal:
         if app.opened != cid:
             raise PermissionError
         if p["action"] == "avatar" and p.get("mid") is None:
+            status = None
+            if cid > 0:
+                from .td import TelegramError
+
+                try:
+                    user = await app.api.call("getUser", user_id=cid)
+                    status = {
+                        "userStatusOnline": "в сети",
+                        "userStatusRecently": "был(а) недавно",
+                        "userStatusLastWeek": "был(а) на этой неделе",
+                        "userStatusLastMonth": "был(а) в этом месяце",
+                        "userStatusOffline": "не в сети",
+                    }.get((user.get("status") or {}).get("@type"))
+                except (TelegramError, TimeoutError):
+                    pass
             photo = (chat.get("photo") or {}).get("small")
             if not photo or not 0 < photo["size"] <= 512000:
-                return {}
+                return {"presence": status} if status else {}
             folder = app.dest.root / "chat"
             folder.mkdir(exist_ok=True)
             path = folder / f"{cid}.jpg"
@@ -678,7 +695,7 @@ class Portal:
                 path, _ = await stage(
                     app.api, app.store, dict(id=cid, content={}), folder, override=(photo, "jpg")
                 )
-            return self.ticket(app, path, cid)
+            return self.ticket(app, path, cid) | ({"presence": status} if status else {})
         mid = integer(p["mid"], 1, 2**53 - 1)
         if mid not in app.visible:
             raise PermissionError
@@ -741,6 +758,12 @@ class Portal:
             path = await avatar(app.api, app.store, m.sender, app.dest.root)
             return self.ticket(app, path, cid)
         live = p.get("live") is True
+        if p.get("inline") is True:
+            from .media import attachment
+
+            entry = attachment(raw["content"])
+            if not entry or not 0 < entry[0].get("size", 0) <= 4_000_000:
+                raise ApiError("tap_to_load", "Откройте вложение для загрузки.", 413)
         if live and not (m.kind == "messagePhoto" and raw["content"].get("video")):
             raise ValueError
         key = (cid, mid, m.edited, live)

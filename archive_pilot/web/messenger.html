@@ -4,111 +4,46 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Spydor · Диалоги</title>
-<style>
-:root{color-scheme:light dark;--bg:#e4f0f5;--panel:#fff;--fg:#15293e;--muted:#4f6578;--soft:#eff4f7;--accent:#1267ae;--out:#d5f6e1;--line:#cedee6}
-@media(prefers-color-scheme:dark){:root{--bg:#0d1a27;--panel:#182b3e;--fg:#e9f2fe;--muted:#adc4d9;--soft:#243c54;--accent:#196eb7;--out:#1c524d;--line:#29445d}}
-*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
-[hidden]{display:none!important}body,main{height:100dvh}main{max-width:1250px;margin:auto;display:grid;grid-template-columns:290px minmax(0,1fr)}
-aside,header,footer,dialog{background:var(--panel);padding:16px}aside{border-right:1px solid var(--line);display:flex;flex-direction:column;gap:14px;min-height:0;overflow:auto}
-h1,h2,p{margin:0}h1{font-size:20px;letter-spacing:2px}h2{font-size:17px}small,time{color:var(--muted);font-size:12px}
-input,textarea,button,select{font:inherit;border:0;border-radius:11px;padding:10px 12px;background:var(--soft);color:inherit;min-width:0}
-input[type=checkbox]{width:19px;height:19px;accent-color:var(--accent)}button{cursor:pointer;font-weight:550}button:disabled{opacity:.5;cursor:default}
-button:hover{filter:brightness(.94)}.primary,[aria-current=true]{background:var(--accent);color:white}
-nav{display:grid;gap:6px}nav button{text-align:left;overflow-wrap:anywhere}
-section{min-height:0;display:flex;flex-direction:column}header,footer{display:grid;gap:8px}header{border-bottom:1px solid var(--line)}
-.line{display:flex;flex-wrap:wrap;align-items:center;gap:7px}.grow{flex:1;min-width:85px}progress{width:100%;accent-color:var(--accent)}
-#feed{flex:1;display:flex;flex-direction:column;overflow:auto;gap:9px;padding:18px;background:radial-gradient(ellipse at top left,#66c8ae26,transparent 65%)}
-article{align-self:flex-start;background:var(--panel);max-width:85%;border-radius:17px 17px 17px 3px;padding:10px 13px;box-shadow:0 2px 3px #0000000a}
-article.mine{align-self:flex-end;background:var(--out);border-radius:17px 17px 3px 17px}
-article p,pre{white-space:pre-wrap;overflow-wrap:anywhere}article button{background:transparent;font-size:13px;padding:4px;color:var(--muted)}
-#notice{padding:6px 14px;font-size:13px;background:var(--panel);color:var(--muted)}#notice:empty{display:none}
-textarea{width:100%;resize:vertical}#file{max-width:100%}dialog{width:min(92%,440px);border:1px solid var(--line);border-radius:18px;color:var(--fg)}
-dialog::backdrop{background:#0c192992}pre{font:inherit;max-height:45vh;overflow:auto}#back{display:none}#empty{margin:auto;color:var(--muted)}
-@media(max-width:720px){main{display:block}aside,section{height:100dvh}main:not(.open) section,main.open aside{display:none}
-#back{display:block}header,footer{padding:9px}button,select,input{font-size:14px;padding:9px}#feed{padding:10px}article{max-width:94%}}
-:root{--accent:#1165c4;--ink:#155fac;--active:#e1eeff;--indicator:#098364;--out:#dbf4eb;--bg:#edf3f9}
-@media(prefers-color-scheme:dark){:root{--ink:#8cc8ff;--active:#233e5d;--indicator:#6addbc;--bg:#0e1c2a;--out:#17483d}}
-body[data-theme=light]{--ink:#155fac;--active:#e1eeff;--indicator:#098364}
-body[data-theme=dark]{--ink:#8cc8ff;--active:#233e5d;--indicator:#6addbc}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
-button,select,label,input,textarea{-webkit-tap-highlight-color:transparent}
-button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,.attach:focus-within{outline:2px solid var(--ink);outline-offset:2px}
-button:active{filter:brightness(.91)}
-aside{gap:12px;min-width:0}section,header,.line,.line>*,#compose,#sheet,#chats{min-width:0}
-.brand{display:flex;align-items:center;gap:10px;font-size:19px;letter-spacing:1.6px}
-.brand svg{background:var(--accent);border-radius:11px;width:34px;height:34px;padding:6px;color:white}
-.brand small{font-size:10px;font-weight:650;letter-spacing:1px;color:var(--ink);background:var(--active);border-radius:8px;padding:3px 7px}
-#account{font-weight:550;overflow-wrap:anywhere}
-#filter{border-radius:14px;min-height:44px;flex-shrink:0}
-#chats{display:flex;flex-direction:column;gap:3px}
-#chats button{display:flex;align-items:center;gap:12px;background:transparent;padding:10px;border-radius:16px;text-align:left}
-#chats button[aria-current=true]{background:var(--active);color:var(--ink)}
-.initials{display:grid;place-items:center;align-self:center;flex:none;width:44px;height:44px;color:white;font-size:16px;font-weight:650;letter-spacing:.3px;border-radius:50%}
-.chatInfo{display:grid;flex:1;min-width:0;gap:3px}
-.chatInfo strong{font-weight:625;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chatInfo small{font-weight:450;overflow-wrap:anywhere}
-.recording{color:var(--indicator);font-size:12px;font-weight:600;white-space:nowrap}
-.space{border-radius:17px;background:var(--soft);padding:13px;margin-top:auto;display:grid;gap:6px}
-.space progress{height:8px;display:block}.space p{font-size:14px;font-weight:550}
-#usage{text-align:right}#watch[aria-pressed=true]{color:var(--indicator)}
-#header button,#back,#find,#refresh{color:var(--ink);background:transparent}
-#header #watch,#header #archive{background:var(--soft)}
-#header #archive[aria-pressed=true]{background:var(--active)}
-#title{display:flex;align-items:center;gap:8px;overflow:hidden;white-space:nowrap}
-#title span{overflow:hidden;text-overflow:ellipsis}
-#feed{background:radial-gradient(ellipse at 70% 20%,#2da6d312,transparent 65%),var(--bg);overscroll-behavior:contain}
-#feed>*{flex-shrink:0}
-.day{align-self:center;border-radius:20px;padding:4px 11px;background:var(--panel);font-weight:550;margin:5px 0}
-article{min-width:0;overflow-wrap:anywhere;font-size:16px}
-article:has(input:checked){outline:2px solid var(--ink)}
-.meta{margin-top:5px}article .meta time{font-variant-numeric:tabular-nums}article .meta button{margin-left:auto;color:var(--ink)}
-article input{margin:0}#notice{overflow-wrap:anywhere}
-.composeLine{display:flex;align-items:end;gap:6px}
-#text{flex:1;min-height:44px;line-height:22px;max-height:120px;resize:none}
-.attach{position:relative;display:grid;place-items:center;border-radius:50%;width:44px;height:44px;color:var(--ink);cursor:pointer}
-.attach svg{width:24px;height:24px}#file{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%!important;height:100%;padding:0}
-#chosen{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-#attachment,#reply{margin-bottom:6px}#prepare{min-height:44px}
-#prepare svg{width:22px;height:22px;display:block}
-#confirm{max-height:90dvh}#confirm pre{white-space:pre-wrap;overflow-wrap:anywhere}
-@media(min-width:721px){main{grid-template-columns:320px minmax(0,1fr)}article{max-width:min(82%,650px)}}
-@media(max-width:720px){
-  body,main,aside,section{height:var(--visible-height,100dvh)}
-  aside,header,footer{padding-inline:max(12px,env(safe-area-inset-left)) max(12px,env(safe-area-inset-right))}
-  #header{gap:3px;padding-bottom:5px}
-  #header .line{flex-wrap:nowrap;gap:4px}
-  #header button{padding:7px;min-height:40px;white-space:nowrap}
-  #header .grow{min-width:0}#header #latest,#header #older{font-size:13px}
-  #header #query{font-size:16px;border-radius:14px;padding:8px 10px}
-  #feed{gap:7px}article{max-width:92%}.line #format{flex:1}
-  #selection{margin-bottom:6px}#text{max-height:23dvh}
-  #notice{max-height:14dvh;overflow:auto}
-  #attachment select{max-width:42%}
-}
-</style>
+<meta name="color-scheme" content="dark light">
+<link rel="stylesheet" href="/glass.css">
+<link rel="stylesheet" href="/app.css">
+<script defer src="/glass.js"></script>
 <script defer src="/download.js"></script><script defer src="/messenger.js"></script>
 </head>
-<body>
+<body data-theme="dark">
 <main id="app">
 <aside>
-<h1 class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" aria-hidden="true"><path d="M19 5H8a3.5 3.5 0 0 0 0 7h8a3.5 3.5 0 0 1 0 7H5M15 2l4 3-4 3M9 16l-4 3 4 3"/></svg>SPYDOR <small>БЕТА</small></h1>
+<div class="brand"><h1>Чаты</h1><span>Spydor</span></div>
 <b id="account">Проверяем сессию…</b>
-<input type="search" id="filter" placeholder="Найти чат по названию или ID" aria-label="Найти чат" autocomplete="off">
+<div id="chatSearch">
+<label class="filterBox"><svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 20.5 16 16M17.5 10.25a7.25 7.25 0 1 1-14.5 0 7.25 7.25 0 0 1 14.5 0Z"/></svg><input type="search" id="filter" placeholder="Поиск чатов" aria-label="Найти чат по названию или ID" autocomplete="off"></label>
+</div>
 <nav id="chats" aria-label="Диалоги"></nav>
-<div class="space"><small>Постоянный архив</small><progress id="bar" aria-label="Заполнение архива" value="0" max="100"></progress><p id="quota"></p>
-<small>Разовые выгрузки не расходуют квоту. Исчезающие сообщения не сохраняются.</small></div>
-<small>Telegram через TDLib · В диалоге видны статусы чтения и набора текста.</small>
+<div class="space"><small>Хранилище</small><progress id="bar" aria-label="Заполнение архива" value="0" max="100"></progress><p id="quota"></p>
+</div>
 </aside>
-<section>
+<section class="conversation">
+<div class="wallpaper"></div>
 <header id="header" hidden>
-<div class="line"><button id="back" aria-label="К чатам">‹ Чаты</button><h2 class="grow" id="title"></h2><button id="watch"></button></div>
-<div class="line"><button id="archive">Архив</button><input class="grow" id="query" type="search" maxlength="200" aria-label="Поиск сообщений" placeholder="Поиск в чате" autocomplete="off" enterkeyhint="search"><button id="find">Найти</button><button id="refresh" aria-label="Обновить" title="Обновить">↻</button></div>
-<div class="line"><button id="older">Ранее</button><button id="latest">К новым</button><small class="grow" id="usage"></small></div>
+<div class="chat-bar">
+<button class="return glass" id="back" aria-label="К чатам"><svg aria-hidden="true" viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M14.75 4 7 12l7.75 8"/></svg><span class="counter" id="unread"></span></button>
+<button class="identity glass" id="chatInfo" aria-label="Поиск и управление чатом" aria-expanded="false" aria-controls="chatOptions">
+<strong id="title"></strong><small id="statusLine"></small>
+</button>
+<button class="header-avatar glass-icon glass" aria-label="Меню чата" title="Меню чата" id="contextMenu"><span class="initials" id="portrait"></span></button>
+</div>
+<div class="glass" id="chatOptions" hidden>
+  <div class="line"><input class="grow" id="query" type="search" maxlength="200" aria-label="Поиск сообщений" placeholder="Поиск в чате" autocomplete="off" enterkeyhint="search"><button id="find">Найти</button></div>
+  <div class="line"><button id="archive">Архив</button><button id="watch"></button><button id="older">Ранее</button><button id="refresh" aria-label="Обновить" title="Обновить">↻</button></div>
+  <small id="usage"></small>
+</div>
 </header>
 <div id="empty">Выберите диалог</div>
 <div id="feed" role="region" aria-label="История" hidden></div>
-<div id="notice" role="status"></div>
 <footer id="tools" hidden>
+<button class="glass glass-icon" id="latest" aria-label="К новым сообщениям" hidden><svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 8 8 8 8-8"/></svg></button>
+<div id="notice" role="status"></div>
+<button id="returnLive" class="glass" hidden></button>
 <div class="line" id="selection" hidden>
 <select id="format" aria-label="Формат"><option value="both">HTML + медиа</option><option value="media">Оригиналы</option><option value="html">HTML</option><option value="txt">Текст</option></select>
 <button id="export">Подготовить</button><button class="primary" id="save" hidden>Скачать</button>
@@ -120,10 +55,15 @@ article input{margin:0}#notice{overflow-wrap:anywhere}
 <option value="document">Документ</option><option value="photo">Фото</option><option value="video">Видео</option><option value="round">Кружок</option><option value="voice">Голосовое</option><option value="audio">Аудио</option><option value="animation">GIF</option><option value="sticker">Стикер</option>
 </select><button id="clearFile" aria-label="Убрать вложение">×</button></div>
 <label id="clipPicker" hidden>Видео Live Photo · MP4 или MOV<input type="file" id="clip" style="width:100%" accept=".mp4,.mov,video/mp4,video/quicktime"></label>
+<div id="voiceState" class="glass" hidden><button type="button" id="dropVoice">Отменить</button><time id="elapsed">0:00</time><button type="button" id="stopVoice">Готово</button></div>
 <div class="composeLine">
-<label class="attach"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20 11 11 20a6 6 0 0 1-8-9l9-8a4.2 4.2 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8"/></svg><input id="file" type="file" aria-label="Вложение"></label>
+<label class="attach glass glass-icon"><svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M20.4 11.2 11 20.6a5.9 5.9 0 0 1-8.3-8.3l9.4-9.4a4.2 4.2 0 0 1 6 6l-9.6 9.6a2.25 2.25 0 0 1-3.18-3.18l8.4-8.4"/></svg><input id="file" type="file" aria-label="Вложение"></label>
+<div class="composeBox glass">
 <textarea id="text" rows="1" maxlength="4096" placeholder="Сообщение" aria-label="Текст"></textarea>
-<button id="prepare" title="Проверить и отправить" aria-label="Проверить и отправить" class="primary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" aria-hidden="true"><path d="m3 3 18 9-18 9 3-9-3-9ZM6 12h15"/></svg></button></div>
+<button id="stickers" title="Эмодзи и стикеры" aria-label="Эмодзи и стикеры"><svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M20.6 14.5A9 9 0 1 1 9.5 3.4M9.5 3.4c.7 6.6 4.6 10.5 11.1 11.1.9-3.1-.1-5.3-3.3-8-3.2-2.9-5.6-3.9-7.8-3.1Z"/></svg></button></div>
+<button id="mic" class="glass glass-icon" aria-label="Записать голосовое сообщение"><svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M8.2 5.1a3.8 3.8 0 0 1 7.6 0v7.5a3.8 3.8 0 0 1-7.6 0ZM4.4 11.6v.8a7.6 7.6 0 0 0 15.2 0v-.8M12 20v2.6"/></svg></button>
+<button id="prepare" title="Проверить и отправить" aria-label="Проверить и отправить" class="primary glass-icon" hidden><svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button></div>
+<div id="emojiTray" class="glass" hidden></div>
 </div>
 </footer>
 </section>

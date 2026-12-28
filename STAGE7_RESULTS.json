@@ -1,0 +1,64 @@
+{
+  "baseline": "a83f34b7f1142a36fb49bf1d2644e84d45a95002",
+  "commit": "9de890a3a47cd09d4c0e41422ddcad47b33aa870",
+  "engines": {
+    "chromium": {
+      "widths": [
+        320,
+        375,
+        376,
+        390,
+        393,
+        430
+      ],
+      "screenshots": 37,
+      "zip_sha256": "e5066c5ed2ae3d464aaaf7cdd3f8f67dfcbbb6d4299913e00174c43e7a4703ee"
+    },
+    "webkit": {
+      "widths": [
+        320,
+        375,
+        376,
+        390,
+        393,
+        430
+      ],
+      "screenshots": 37,
+      "zip_sha256": "73a6509cb643aa66494f9e2103b7888eb0834842a100775e9837885627959d7c"
+    }
+  },
+  "unchanged_manual_modules": [
+    "gate",
+    "history",
+    "journal",
+    "portal",
+    "capture",
+    "beta",
+    "store"
+  ],
+  "baseline_passed": 58,
+  "local_passed": 72,
+  "new_tests": [
+    "test_stage7.ApprovedProfiles.test_concurrent_profile_scope_and_revocation",
+    "test_stage7.ApprovedProfiles.test_explicit_consent_for_every_profile",
+    "test_stage7.ApprovedProfiles.test_session_replay_after_restart",
+    "test_stage7.PrivateConfig.test_child_environment",
+    "test_stage7.PrivateConfig.test_config_has_one_path_and_a_size_limit",
+    "test_stage7.PrivateConfig.test_no_inherited_readers",
+    "test_stage7.PrivateConfig.test_owner_only_and_no_content_in_errors",
+    "test_stage7.Transfer.test_file_unchanged_between_validation_and_open",
+    "test_stage7.Transfer.test_logout_clears_cookie_and_server_session",
+    "test_stage7.Transfer.test_range_privacy_and_owner_type",
+    "test_stage7_recovery.SyntheticRecovery.test_interruption_preserves_previous_backup",
+    "test_stage7_recovery.SyntheticRecovery.test_no_disk_space_no_partial_restore",
+    "test_stage7_recovery.SyntheticRecovery.test_round_trip_and_fresh_export",
+    "test_stage7_recovery.SyntheticRecovery.test_wrong_owner_key_consent_and_truncated_copy"
+  ],
+  "observations": {
+    "admin_subject_with_developer_mode_off": true,
+    "visible_marker_in_sqlite": true,
+    "document_stored_as_supplied": true,
+    "server_zip_readable_without_key": true
+  },
+  "observed_blockers": true
+}

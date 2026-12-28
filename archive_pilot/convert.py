@@ -7,6 +7,67 @@ import sys
 from pathlib import Path
 
 
+def voice_recording(path, plan):
+    """Запись WebView (WebM/MP4) в голосовое Ogg Opus. Исходник принадлежит текущей загрузке."""
+    import imageio_ffmpeg
+
+    fmt = {".webm": "webm", ".m4a": "mov", ".mp4": "mov"}.get(path.suffix)
+    if not fmt or not 0 < path.stat().st_size <= 12_000_000:
+        raise ValueError("Недопустимый формат или размер записи")
+    plan.space(path.parent, 4_000_000)
+    result = path.with_suffix(".ogg")
+    cmd = [
+        imageio_ffmpeg.get_ffmpeg_exe(),
+        "-nostdin",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        fmt,
+        "-i",
+        str(path),
+        "-map",
+        "0:a:0",
+        "-map_metadata",
+        "-1",
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "48000",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "48k",
+        "-threads",
+        "1",
+        "-fs",
+        "3000000",
+        "-n",
+        str(result),
+    ]
+    try:
+        subprocess.run(
+            cmd,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if not 100 < result.stat().st_size < 3_000_000:
+            raise ValueError("Пустая или слишком длинная запись")
+        path.unlink()
+        return result
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        result.unlink(missing_ok=True)
+        raise ValueError("Запись недоступна для преобразования") from exc
+
+
 def convert(path, plan):
     path = Path(path)
     if path.suffix not in (".ogg", ".opus", ".oga", ".tgs"):

@@ -6,13 +6,14 @@ import os
 import secrets
 import time
 
+from .convert import voice_recording
 from .download import Delivery, serve
 from .errors import ApiError
 from .export import one_off, verify
 from .history import Message, check_chat, disappearing, normalize
 from .journal import archived_page, enrich, fields, retained
 from .local import scratch
-from .media import FIELDS, SAFE_SUFFIXES, permitted
+from .media import FIELDS, SAFE_SUFFIXES, attachment, permitted
 from .picker import original
 from .presentation import display
 from .storage import Directory, fingerprint
@@ -256,6 +257,18 @@ class Messenger:
             if self.file and self.upload_until <= time.monotonic():
                 self.discard()
                 raise ApiError("upload_expired", "Загрузите вложение заново.", 409)
+            if (
+                self.file
+                and p.get("kind") == "voice"
+                and self.file[1].suffix in {".webm", ".m4a", ".mp4"}
+            ):
+                try:
+                    voice = await asyncio.to_thread(voice_recording, self.file[1], self.store.plan)
+                except ValueError as exc:
+                    raise ApiError(
+                        "voice_format", "Проверьте голосовую запись или отправьте как файл."
+                    ) from exc
+                self.file = self.file[0], voice
             content = outgoing(
                 p["text"],
                 self.file[1] if self.file else None,
@@ -426,6 +439,14 @@ class Messenger:
                 out=m.outgoing,
                 **display(m),
             )
+            if self.store.managed and m.kind != "messageText":
+                try:
+                    media = attachment(item["content"])
+                    if media:
+                        rows[mid]["size"] = media[0].get("size", 0)
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    # Отсутствие размера исключает автопросмотр, сообщение остаётся доступным.
+                    pass
         if self.store.managed:
             for mid in missing:
                 rows[mid].update(
