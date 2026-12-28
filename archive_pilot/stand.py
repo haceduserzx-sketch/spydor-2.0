@@ -3,6 +3,7 @@
 import os
 import re
 import ssl
+import stat
 import tomllib
 from dataclasses import dataclass
 from getpass import getpass
@@ -57,20 +58,48 @@ def check_tls(cert, key, *, handshake=False):
     raise SetupError("Не удалось согласовать внутреннее соединение TLS")
 
 
+def _read_private_config(source):
+    source = source.absolute()
+    project = Path(__file__).resolve().parents[1]
+    if source.resolve().is_relative_to(project) or source.is_relative_to(project):
+        raise PermissionError
+    if any(p.is_symlink() or p.is_junction() for p in (source, *source.parents)):
+        raise PermissionError
+    before = source.stat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise PermissionError
+    with source.open("rb") as stream:
+        # Проверяем тот дескриптор, из которого затем читается TOML.
+        info = os.fstat(stream.fileno())
+        if not os.path.samestat(before, info) or info.st_nlink != 1:
+            raise PermissionError
+        if os.name == "nt":
+            from ._win_acl import private_acl
+
+            if not private_acl(stream):
+                raise PermissionError
+        elif info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise PermissionError
+        limit = 64 * 1024
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError
+        return data.decode("utf-8-sig")
+
+
 def private_settings(path):
     if not path:
         return {}
-    source = Path(path)
-    if source.is_symlink() or source.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
-        raise SetupError("Разместите файл секретов вне репозитория без символьных ссылок")
-    if not source.is_file():
-        raise SetupError("Файл секретов не найден")
-    if os.name != "nt" and source.stat().st_mode & 0o077:
-        raise SetupError("Ограничьте доступ к файлу секретов правами владельца")
     try:
-        settings = tomllib.loads(source.read_text("utf-8-sig"))
-    except (ValueError, OSError):
-        raise SetupError("Проверьте формат TOML и доступ к файлу секретов") from None
+        settings = tomllib.loads(_read_private_config(Path(path)))
+    except PermissionError:
+        raise SetupError(
+            "Нужен отдельный приватный TOML вне проекта, без ссылок и доступа посторонних."
+        ) from None
+    except (ValueError, OSError, RecursionError):
+        raise SetupError(
+            "Проверьте формат TOML, размер до 64 КиБ и доступ к файлу секретов"
+        ) from None
     if set(settings) - {"bot_token", "api_id", "api_hash", "db_keys"} or not isinstance(
         settings.get("db_keys", {}), dict
     ):
@@ -120,7 +149,10 @@ class Credentials:
     def clear_environment(self):
         # Конвертеры и другие дочерние процессы не должны наследовать эти переменные.
         for key in list(os.environ):
-            if key in {"SPYDOR_BOT_TOKEN", "PILOT_API_ID", "PILOT_API_HASH"} or key.startswith(
-                "SPYDOR_DB_KEY_"
-            ):
+            if key in {
+                "SPYDOR_PRIVATE",
+                "SPYDOR_BOT_TOKEN",
+                "PILOT_API_ID",
+                "PILOT_API_HASH",
+            } or key.startswith("SPYDOR_DB_KEY_"):
                 os.environ.pop(key, None)

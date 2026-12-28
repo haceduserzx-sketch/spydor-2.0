@@ -1,6 +1,8 @@
 """Локальный HTTPS-стенд. Нет публичной привязки и открытия произвольных путей."""
 
+import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -20,6 +22,12 @@ from .history import ProtectedChat, SponsoredChannel
 from .td import TelegramError
 
 
+def _file_tag(info):
+    # Метка для If-Range без выдачи идентификаторов файловой системы клиенту.
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return '"' + hashlib.sha256(repr(identity).encode("ascii")).hexdigest() + '"'
+
+
 class Delivery:
     def __init__(self, owner, folder):
         self.owner = owner
@@ -33,7 +41,8 @@ class Delivery:
     def issue(self, owner, path, ttl=600):
         path = Path(path)
         if (
-            owner != self.owner
+            type(owner) is not int
+            or owner != self.owner
             or path.is_symlink()
             or path.resolve().parent not in (self.folder, self.vault, self.media)
         ):
@@ -44,30 +53,20 @@ class Delivery:
             raise ValueError("Недопустимый срок ссылки")
         token = "/d/" + secrets.token_urlsafe(32)
         stat = path.stat()
-        self.tickets[token] = (
-            path,
-            time.monotonic() + ttl,
-            stat.st_ino,
-            stat.st_size,
-            stat.st_mtime_ns,
-        )
+        self.tickets[token] = (path, time.monotonic() + ttl, _file_tag(stat))
         return {"url": self.origin + token, "file_name": path.name}
 
     def find(self, target):
         entry = self.tickets.get(target)
         if not entry:
             return
-        path, until, inode, size, changed = entry
+        path, until, tag = entry
         try:
             stat = path.stat()
         except OSError:
             return
-        if (
-            time.monotonic() < until
-            and not path.is_symlink()
-            and (inode, size, changed) == (stat.st_ino, stat.st_size, stat.st_mtime_ns)
-        ):
-            return path, size, f'"{inode:x}-{size:x}-{changed:x}"'
+        if time.monotonic() < until and not path.is_symlink() and _file_tag(stat) == tag:
+            return path, stat.st_size, tag
 
 
 @contextmanager
@@ -89,10 +88,11 @@ def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, po
                     else "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'"
                 ),
             )
-            if cookie:
+            if cookie is not None:
                 self.send_header(
                     "Set-Cookie",
-                    f"__Host-spydor={cookie}; Path=/; Max-Age=1800; Secure; HttpOnly; SameSite=Strict",
+                    f"__Host-spydor={cookie}; Path=/; Max-Age={1800 if cookie else 0}; "
+                    "Secure; HttpOnly; SameSite=Strict",
                 )
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(data)))
@@ -142,6 +142,8 @@ def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, po
                         result = {"ok": True}
                     else:
                         result = portal.request(self.session(), data)
+                    if data.get("action") == "logout":
+                        cookie = ""
                 return self.reply(200, json.dumps(result).encode(), "application/json", cookie)
             except ApiError as exc:
                 return reject(exc.status, exc.code, exc.message)
@@ -297,10 +299,20 @@ def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, po
                 if not match or first > last:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Cache-Control", "private, no-store")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
             try:
-                with path.open("rb") as source:
+                source = path.open("rb")
+            except OSError:
+                return self.reply(404)
+            try:
+                with source:
+                    # Между проверкой билета и открытием файл мог быть пересоздан.
+                    if _file_tag(os.fstat(source.fileno())) != etag:
+                        return self.reply(404)
                     source.seek(first)
                     length = last - first + 1
                     self.send_response(206 if partial else 200)
@@ -326,6 +338,7 @@ def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, po
                     )
                     self.send_header("Access-Control-Allow-Origin", "https://web.telegram.org")
                     self.send_header("Cache-Control", "private, no-store")
+                    self.send_header("Referrer-Policy", "no-referrer")
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("ETag", etag)

@@ -78,9 +78,16 @@ async function run(){
         const header=await page.locator(".chat-bar").boundingBox();
         assert.ok(d.y+d.height<=first.y&&d.y>=header.y+header.height,"date overlaps header or first message");
       };
+      const sessionCookie=async()=>{
+        const [cookie]=(await context.cookies(origin)).filter(c=>c.name==="__Host-spydor");
+        assert.ok(cookie?.secure && cookie.httpOnly && cookie.sameSite==="Strict" && cookie.path==="/");
+        assert.equal(await page.evaluate(()=>document.cookie.includes("__Host-spydor")),false);
+      };
       try {
         await page.goto(origin+"/");
         await page.locator("#chats button").nth(1).waitFor();
+        await sessionCookie();
+        assert.equal(await page.locator("#accountSwitch").inputValue(),"106");
         await check("chats");
         await snap("list");
         if(width===375){
@@ -321,6 +328,12 @@ async function run(){
         if(width===430){
           auth=await fixture("switch");
           await page.goto(origin+"/");
+          await page.locator("#chats button").first().waitFor();
+          await sessionCookie();
+          assert.match(await page.locator("#account").textContent(),/107$/);
+          assert.equal(await page.locator("#accountSwitch,#developer").count(),0);
+          assert.equal(await page.locator("#betaMenu button").filter({hasText:"Админ"}).count(),0);
+          await snap("tester");
           await page.locator("#storageButton").click();
           const action=label=>page.locator("#sheet button").filter({hasText:label}).first().click();
           let polls=0,quotes=0;
@@ -348,6 +361,8 @@ async function run(){
           assert.match((await page.locator("#quota").innerText()).replace(/\s/g,""),/1500МБ/);
           await snap("testdc");
           await action("История платежей");
+          await page.locator(".paymentRow").first().waitFor();
+          assert.equal(await page.locator(".paymentRow").count(),1);
           await page.locator(".paymentRow").first().click();
           await action("Сообщить администратору");
           await page.getByText("Обращение принято",{exact:true}).waitFor();
@@ -357,6 +372,11 @@ async function run(){
           await action("Подтвердить возврат");
           await page.getByText("Возвращён",{exact:true}).waitFor();
           assert.match(await page.locator("#quota").innerText(),/1 ГБ/);
+          await action("К профилю");
+          await action("Выйти из Mini App");
+          await page.getByText(/Доступ завершён/).waitFor();
+          assert.equal((await context.cookies(origin)).some(c=>c.name==="__Host-spydor"),false);
+          assert.equal(await page.locator("#app,#chats,#sheet").count(),0);
         }
         assert.deepEqual(errors,[]);
         console.log(key,"OK");
