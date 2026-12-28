@@ -54,7 +54,24 @@ async function run(){
       };
       await context.route("**/*",route=>{
         const current=route.request().url();
-        if(current.startsWith("https://telegram.org/js/telegram-web-app.js"))return route.fulfill({contentType:"text/javascript",body:'window.invoiceCalls=0;window.Telegram={WebApp:{ready(){},isVersionAtLeast(){return true},openInvoice(url,cb){window.testInvoice=url;window.invoiceCalls++;cb("paid")},initData:'+JSON.stringify(auth)+'}}'});
+        if(current.startsWith("https://telegram.org/js/telegram-web-app.js"))return route.fulfill({
+          contentType:"text/javascript",body:`
+            window.invoiceCalls=0;
+            const handlers=new Map();
+            window.emitInsetChange=name=>{
+              if(!handlers.has(name))throw Error("Нет подписки на "+name);
+              for(const callback of handlers.get(name))callback();
+            };
+            window.Telegram={WebApp:{
+              ready(){},isVersionAtLeast(){return true},
+              onEvent(name,fn){
+                if(!handlers.has(name))handlers.set(name,new Set());
+                handlers.get(name).add(fn);
+              },
+              openInvoice(url,cb){window.testInvoice=url;window.invoiceCalls++;cb("paid")},
+              initData:${JSON.stringify(auth)}
+            }};`
+        });
         if(current.startsWith(origin+"/")||current.startsWith("file:"))return route.continue();
         errors.push("external request");return route.abort();
       });
@@ -160,6 +177,12 @@ async function run(){
         assert.equal(await page.locator(".msg-row").count(),1);
         await page.locator("#returnLive").click();
         await page.locator("#msg-6").waitFor();
+        if(width===393){
+          // Установить исходную позицию после загрузки вложений, до изменения высоты.
+          await page.locator("#msg-4 img").waitFor();
+          await page.locator("#msg-6 img").waitFor();
+          await page.locator("#feed").evaluate(e=>e.scrollTop=e.scrollHeight);
+        }
         await page.locator("#text").fill("Тест поля ввода");
         await page.setViewportSize({width,height:Math.round(height*.57)});
         await page.waitForTimeout(240);
@@ -169,36 +192,43 @@ async function run(){
         await page.setViewportSize({width,height});
         await page.locator("#text").fill("");
         if(width===393){
-          await page.evaluate(()=>{
+          const insets=values=>page.evaluate(({safe,content})=>{
             const s=document.documentElement.style;
-            s.setProperty("--tg-safe-area-inset-top","47px");
-            s.setProperty("--tg-content-safe-area-inset-top","38px");
-            s.setProperty("--tg-safe-area-inset-bottom","34px");
-          });
+            for(const [prefix,sides] of [["safe",safe],["content-safe",content]]){
+              if(!sides)continue;
+              for(const side of ["top","bottom","left","right"]){
+                const prop="--tg-"+prefix+"-area-inset-"+side;
+                if(side in sides)s.setProperty(prop,sides[side]+"px");
+                else s.removeProperty(prop);
+              }
+              window.emitInsetChange(prefix==="safe"?"safeAreaChanged":"contentSafeAreaChanged");
+            }
+          },values);
+          await page.waitForFunction(h=>visualViewport.height===h&&!document.body.classList.contains("keyboard"),height);
+          await insets({safe:{top:47,bottom:34},content:{top:38}});
           await check("safe areas");
           assert.ok((await page.locator("#chatInfo").boundingBox()).y>=85);
           const box=await page.locator(".composeBox").boundingBox();
           assert.ok(box.y+box.height<=height-34);
           await snap("safe");
-          await page.evaluate(()=>{
-            const s=document.documentElement.style;
-            s.setProperty("--tg-safe-area-inset-top","0px");
-            s.setProperty("--tg-content-safe-area-inset-top","0px");
-            s.setProperty("--tg-safe-area-inset-left","48px");
-            s.setProperty("--tg-safe-area-inset-right","48px");
-          });
+          const end=await page.locator("#msg-6").boundingBox();
+          const input=await page.locator(".composeBox").boundingBox();
+          assert.ok(end.y+end.height<input.y,"safe area obscures the last message");
+          const feed=page.locator("#feed");
+          assert.ok(await feed.evaluate(e=>Math.abs(e.scrollHeight-e.scrollTop-e.clientHeight)<=1));
+          // При чтении начала переписки события SDK не должны тянуть пользователя вниз.
+          await feed.evaluate(e=>e.scrollTop=0);
+          await page.waitForFunction(()=>!document.body.classList.contains("scrolled"));
+          await insets({safe:{top:37,bottom:34}});
+          await check("safe area while reading");
+          assert.equal(await feed.evaluate(e=>e.scrollTop),0);
+          await insets({safe:{left:48,right:48,bottom:34},content:{}});
           await page.setViewportSize({width:height,height:width});
           await snap("landscape");
           assert.ok((await page.locator("#back").boundingBox()).x>=48);
           assert.ok((await page.locator("#contextMenu").boundingBox()).x<height-88);
           await page.setViewportSize({width,height});
-          await page.evaluate(()=>{
-            const s=document.documentElement.style;
-            for(const side of ["top","bottom","left","right"]){
-              s.removeProperty("--tg-safe-area-inset-"+side);
-              s.removeProperty("--tg-content-safe-area-inset-"+side);
-            }
-          });
+          await insets({safe:{},content:{}});
         }
         if(width===390&&engine==="chromium"){
           // Запись тестового трека Chrome. Ни микрофон компьютера, ни Telegram не используются.
