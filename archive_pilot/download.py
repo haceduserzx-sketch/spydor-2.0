@@ -84,9 +84,9 @@ def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, po
             self.send_header(
                 "Content-Security-Policy",
                 (
-                    "default-src 'self'; script-src 'self' https://telegram.org; style-src 'unsafe-inline'; frame-ancestors https://web.telegram.org; base-uri 'none'"
+                    "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors https://web.telegram.org; base-uri 'none'"
                     if portal
-                    else "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+                    else "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'"
                 ),
             )
             if cookie:
@@ -233,6 +233,17 @@ def serve(delivery, cert, key, selector=None, *, messenger=None, portal=None, po
             self.do_GET()
 
         def do_GET(self):
+            if portal or messenger:
+                styles = {
+                    "/glass.css": ("web/glass.css", "text/css; charset=utf-8"),
+                    "/app.css": ("web/app.css", "text/css; charset=utf-8"),
+                    "/glass.js": ("web/glass.js", "text/javascript; charset=utf-8"),
+                    "/dark.jpg": ("assets/dark.jpg", "image/jpeg"),
+                    "/light.jpg": ("assets/light.jpg", "image/jpeg"),
+                }
+                if self.path in styles:
+                    name, mime = styles[self.path]
+                    return self.reply(200, (Path(__file__).parent / name).read_bytes(), mime)
             if portal and self.path in ("/", "/beta.js", "/messenger.js", "/download.js"):
                 web = Path(__file__).parent / "web"
                 if self.path == "/":

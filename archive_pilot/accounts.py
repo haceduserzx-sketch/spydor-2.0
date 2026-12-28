@@ -1,7 +1,9 @@
-"""Локальные тарифы закрытой беты. Нет платёжного транспорта или вызовов Bot API."""
+"""Учёт тарифов и прав профиля. Платёжный транспорт отделён от SQLite."""
 
 import secrets
 import time
+
+from .errors import ApiError
 
 DAY = 86400
 SCHEMA = """
@@ -9,7 +11,7 @@ CREATE TABLE IF NOT EXISTS beta(
  id INTEGER PRIMARY KEY CHECK(id=1), blocked INTEGER DEFAULT 0, epoch INTEGER DEFAULT 0,
  trial INTEGER DEFAULT 0, expires INTEGER DEFAULT 0, discount INTEGER DEFAULT 0,
  notify INTEGER DEFAULT 1, payment_notice INTEGER DEFAULT 1, expiry_notice INTEGER DEFAULT 0,
- theme TEXT DEFAULT 'system', referral INTEGER, phone_verified INTEGER DEFAULT 0);
+ theme TEXT DEFAULT 'dark', referral INTEGER, phone_verified INTEGER DEFAULT 0);
 INSERT OR IGNORE INTO beta(id) VALUES(1);
 CREATE TABLE IF NOT EXISTS inbox(
  id INTEGER PRIMARY KEY, stamp INTEGER, body TEXT, seen INTEGER DEFAULT 0, once TEXT UNIQUE);
@@ -21,7 +23,28 @@ CREATE TABLE IF NOT EXISTS audit(
  seq INTEGER PRIMARY KEY,stamp INTEGER,actor INTEGER,operation TEXT,ref TEXT);
 CREATE TABLE IF NOT EXISTS actions(request TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS sessions_used(signature TEXT PRIMARY KEY,until_at INTEGER);
+CREATE TABLE IF NOT EXISTS payment_terms(
+ id TEXT PRIMARY KEY REFERENCES orders(id), provider TEXT NOT NULL, paid INTEGER, refunded INTEGER,
+ starts INTEGER, ends INTEGER, series TEXT, renew INTEGER NOT NULL DEFAULT 0, due INTEGER,
+ precheckout TEXT, intent TEXT NOT NULL DEFAULT 'purchase');
+CREATE UNIQUE INDEX IF NOT EXISTS one_local_auto ON payment_terms(renew)
+ WHERE renew=1 AND provider='local';
+CREATE TABLE IF NOT EXISTS stars_events(
+ update_id INTEGER PRIMARY KEY,stamp INTEGER NOT NULL,operation TEXT NOT NULL,
+ order_id TEXT NOT NULL REFERENCES orders(id));
+INSERT OR IGNORE INTO orders(id,product,stars,days,volume,created,status,receipt,version,discount)
+ SELECT lower(hex(randomblob(16))),'admin',0,0,bytes,0,'granted',receipt,plan,0 FROM grants
+ WHERE plan='admin' AND price=0 AND NOT EXISTS(SELECT 1 FROM orders WHERE receipt=grants.receipt);
+INSERT OR IGNORE INTO payment_terms(id,provider,paid,intent)
+ SELECT id,CASE WHEN product='admin' THEN 'admin' ELSE 'local' END,
+ CASE WHEN status='paid' THEN created END,
+ CASE WHEN product='admin' THEN 'grant' ELSE 'purchase' END FROM orders;
 """
+
+ORDER = "SELECT * FROM orders JOIN payment_terms USING(id)"
+TTL = 600
+# После одобрения Telegram может доставить событие позже времени жизни ссылки.
+SETTLEMENT_GRACE = DAY
 
 
 def now():
@@ -80,9 +103,9 @@ class Account:
     def prices(self, discount):
         plan = self.store.plan
         items = [
-            ("month", 75, 30, 0),
-            ("quarter", 202, 90, 0),
-            ("year", 765, 365, 0),
+            ("month", plan.month_stars, 30, 0),
+            ("quarter", plan.quarter_stars, 90, 0),
+            ("year", plan.year_stars, 365, 0),
             ("storage", plan.price, 0, plan.extra),
         ]
         return {
@@ -103,8 +126,15 @@ class Account:
             db.execute(f"UPDATE beta SET {field}=?", (val,))
 
     def summary(self):
-        state = self.state()
         with self.store.tx() as db:
+            state = dict(db.execute("SELECT * FROM beta").fetchone())
+            self.expire(db)
+            renewal = db.execute(
+                """SELECT id,stars,due,renew,provider FROM orders JOIN payment_terms USING(id)
+                WHERE series=id AND status='paid' AND (due>? OR renew=1)
+                ORDER BY renew DESC,due DESC LIMIT 1""",
+                (now(),),
+            ).fetchone()
             if state["expires"] and state["expires"] <= now() and not state["expiry_notice"]:
                 notice(db, "Срок тестовой подписки истёк")
                 db.execute("UPDATE beta SET expiry_notice=1")
@@ -123,6 +153,7 @@ class Account:
             q = self.store.quota(db)
         return dict(
             state=state,
+            renewal=dict(renewal) if renewal else None,
             inbox=inbox,
             orders=orders,
             prices=self.prices(state["discount"]),
@@ -164,13 +195,73 @@ class Account:
                 (now(), "Принято приглашение, добавлено 3 дня"),
             )
 
-    def quote(self, product):
-        state = self.state()
-        if state["blocked"]:
-            raise PermissionError
-        price = self.prices(state["discount"])[product]
+    @staticmethod
+    def expire(db):
+        stamp = now()
+        db.execute(
+            """UPDATE orders SET status='expired' WHERE status='pending' AND created<=?
+                    AND (created<=? OR id IN (SELECT id FROM payment_terms WHERE precheckout IS NULL))""",
+            (stamp - TTL, stamp - SETTLEMENT_GRACE),
+        )
+        # Отмена в самом Telegram не обязана сопровождаться новым платежом.
+        db.execute(
+            """UPDATE payment_terms SET renew=0 WHERE provider='telegram_test'
+                    AND renew=1 AND due<=?""",
+            (stamp - SETTLEMENT_GRACE,),
+        )
+
+    def quote(self, product, *, recurring=False, provider="local"):
+        if type(recurring) is not bool or recurring and product != "month":
+            raise ApiError("bad_period", "Автопродление доступно для тарифа на 30 дней.")
         key = secrets.token_hex(16)
         with self.store.tx() as db:
+            state = db.execute("SELECT * FROM beta").fetchone()
+            if state["blocked"]:
+                raise PermissionError
+            # Персональная скидка одноразовая. Сумма регулярного счёта фиксируется отдельно.
+            discount = 0 if recurring else state["discount"]
+            price = self.prices(discount).get(product)
+            if not price:
+                raise ApiError("unknown_product", "Тариф недоступен.")
+            self.expire(db)
+            # Закрытие окна или потеря ответа не должны создавать второй счёт.
+            # Разовый месяц и подписка с продлением — разные предложения.
+            existing = db.execute(
+                ORDER
+                + """ WHERE product=? AND provider=? AND status='pending'
+                AND (series IS NOT NULL)=? AND version=? AND stars=? AND days=? AND volume=?
+                AND discount=? ORDER BY created DESC LIMIT 1""",
+                (
+                    product,
+                    provider,
+                    recurring,
+                    self.store.plan.version,
+                    price["stars"],
+                    price["days"],
+                    price["volume"],
+                    discount,
+                ),
+            ).fetchone()
+            if existing and existing["precheckout"]:
+                raise ApiError(
+                    "payment_pending", "Ждём подтверждения Telegram. Проверьте историю.", 409
+                )
+            if existing:
+                return self.offer(
+                    existing["id"], product, provider, recurring, existing["created"], price
+                )
+            if (
+                recurring
+                and db.execute(
+                    """SELECT 1 FROM orders JOIN payment_terms USING(id)
+                WHERE renew=1 OR (series=id AND (status='pending' OR (status='paid' AND due>?)))""",
+                    (now(),),
+                ).fetchone()
+            ):
+                raise ApiError(
+                    "existing_cycle", "Уже есть ежемесячный счёт. Проверьте историю платежей.", 409
+                )
+            stamp = now()
             db.execute(
                 "INSERT INTO orders VALUES(?,?,?,?,?,?,'pending',NULL,?,?)",
                 (
@@ -179,51 +270,220 @@ class Account:
                     price["stars"],
                     price["days"],
                     price["volume"],
-                    now(),
+                    stamp,
                     self.store.plan.version,
-                    state["discount"],
+                    discount,
                 ),
             )
-        return dict(id=key, product=product, currency="XTR", sandbox=True, **price)
+            db.execute(
+                "INSERT INTO payment_terms(id,provider,series) VALUES(?,?,?)",
+                (key, provider, key if recurring else None),
+            )
+        return self.offer(key, product, provider, recurring, stamp, price)
+
+    def offer(self, key, product, provider, recurring, stamp, price):
+        return dict(
+            id=key,
+            product=product,
+            version=self.store.plan.version,
+            currency="XTR",
+            sandbox=True,
+            provider=provider,
+            recurring=recurring,
+            valid_until=stamp + TTL,
+            **price,
+        )
+
+    def validate_order(self, db, order, provider, currency, stars):
+        if (
+            not order
+            or order["provider"] != provider
+            or currency != "XTR"
+            or type(stars) is not int
+            or stars != order["stars"]
+        ):
+            raise ApiError("invalid_payment", "Проверьте счёт, валюту и число звёзд.")
+        state = db.execute("SELECT * FROM beta").fetchone()
+        discount = 0 if order["series"] else state["discount"]
+        price = self.prices(discount).get(order["product"])
+        if (
+            discount
+            and db.execute(
+                ORDER
+                + """ WHERE id<>? AND discount>0 AND status='pending'
+            AND precheckout IS NOT NULL AND created>?""",
+                (order["id"], now() - SETTLEMENT_GRACE),
+            ).fetchone()
+        ):
+            raise ApiError("discount_pending", "Скидка уже использована в ожидающем счёте.", 409)
+        if (
+            state["blocked"]
+            or order["created"] + TTL <= now()
+            or order["status"] != "pending"
+            or order["version"] != self.store.plan.version
+            or order["discount"] != discount
+            or price != {k: order[k] for k in ("stars", "days", "volume")}
+        ):
+            raise ApiError(
+                "stale_order", "Срок или условия счёта изменились. Оформите новый заказ.", 409
+            )
 
     def checkout(self, p):
+        if p.get("sandbox") is not True:
+            raise ApiError("test_only", "Разрешены только тестовые платежи.")
         with self.store.tx() as db:
-            order = db.execute("SELECT * FROM orders WHERE id=?", (p["order"],)).fetchone()
+            order = db.execute(ORDER + " WHERE id=?", (p["order"],)).fetchone()
             if (
-                not order
-                or p.get("currency") != "XTR"
-                or type(p.get("stars")) is not int
-                or order["stars"] != p["stars"]
-                or p.get("sandbox") is not True
-            ):
-                raise ValueError("Неверное тестовое подтверждение")
-            if order["status"] == "paid":
-                return False
-            state = db.execute("SELECT * FROM beta").fetchone()
-            if (
-                state["blocked"]
-                or order["created"] + 600 <= now()
-                or order["status"] != "pending"
-                or state["discount"] != order["discount"]
-                or order["version"] != self.store.plan.version
-            ):
-                raise ValueError("Требуется новый заказ")
-            receipt = "sandbox-" + order["id"]
-            if order["volume"]:
-                db.execute(
-                    "INSERT INTO grants VALUES(?,?,?,?)",
-                    (receipt, order["volume"], order["stars"], order["version"]),
+                order
+                and order["status"] == "paid"
+                and order["provider"] == "local"
+                and (
+                    p.get("currency") == "XTR"
+                    and type(p.get("stars")) is int
+                    and p["stars"] == order["stars"]
                 )
-                db.execute("UPDATE profile SET blocked=0")
-            else:
-                extend(db, order["days"])
-            db.execute("UPDATE beta SET discount=0")
-            db.execute(
-                "UPDATE orders SET status='paid',receipt=? WHERE id=?", (receipt, order["id"])
-            )
-            audit(db, self.store.owner, "sandbox", receipt)
-            notice(db, f"Тестовое начисление · {order['stars']} XTR. Реальных списаний нет.")
+            ):
+                return False
+            self.validate_order(db, order, "local", p.get("currency"), p.get("stars"))
+            self.settle(db, order, "sandbox-" + order["id"])
             return True
+
+    def update_capacity(self, db):
+        q = self.store.quota(db)
+        db.execute("UPDATE profile SET blocked=?", (q["used"] >= q["limit"],))
+
+    def settle(self, db, order, receipt, *, cycle=False, due=None):
+        """Единая транзакция для локального подтверждения и проверенного события Test DC."""
+        key = order["id"]
+        stamp = now()
+        if db.execute("SELECT 1 FROM orders WHERE receipt=?", (receipt,)).fetchone():
+            return False
+        if cycle:
+            if not order["series"] or order["series"] != key:
+                raise ValueError("Нет исходной подписки")
+            key = secrets.token_hex(16)
+            db.execute(
+                "INSERT INTO orders VALUES(?,?,?,?,?,?,'pending',NULL,?,0)",
+                (key, "month", order["stars"], 30, 0, stamp, order["version"]),
+            )
+            db.execute(
+                "INSERT INTO payment_terms(id,provider,series) VALUES(?,?,?)",
+                (key, order["provider"], order["series"]),
+            )
+        if not db.execute(
+            "UPDATE orders SET status='paid',receipt=? WHERE id=? AND status='pending'",
+            (receipt, key),
+        ).rowcount:
+            raise ApiError("order_closed", "Счёт уже закрыт.", 409)
+        start = end = None
+        intent = "purchase"
+        if order["volume"]:
+            db.execute(
+                "INSERT INTO grants VALUES(?,?,?,?)",
+                (receipt, order["volume"], order["stars"], order["version"]),
+            )
+            self.update_capacity(db)
+        else:
+            expiry = db.execute("SELECT expires FROM beta").fetchone()[0]
+            # Для Test DC отсчёт начинается с оплаченного периода, даже при задержке доставки.
+            origin = due - order["days"] * DAY if due and order["series"] else stamp
+            start = max(origin, expiry)
+            end = start + order["days"] * DAY
+            intent = "auto" if cycle else "renewal" if expiry > stamp else "purchase"
+            db.execute("UPDATE beta SET expires=?,expiry_notice=0", (end,))
+        if not cycle and order["discount"]:
+            db.execute("UPDATE beta SET discount=0 WHERE discount=?", (order["discount"],))
+        db.execute(
+            "UPDATE payment_terms SET paid=?,starts=?,ends=?,intent=? WHERE id=?",
+            (stamp, start, end, intent, key),
+        )
+        if order["series"]:
+            db.execute(
+                "UPDATE payment_terms SET renew=?,due=? WHERE id=?",
+                (order["renew"] if cycle else 1, due or stamp + 30 * DAY, order["series"]),
+            )
+        audit(
+            db, self.store.owner, "sandbox" if order["provider"] == "local" else "test_stars", key
+        )
+        notice(
+            db,
+            ("Автопродление" if cycle else "Тестовая покупка")
+            + f" · {order['stars']} XTR. Реальных списаний нет.",
+        )
+        return True
+
+    def renew_due(self):
+        with self.store.tx() as db:
+            root = db.execute(
+                ORDER + " WHERE renew=1 AND due<=? AND provider='local' AND status='paid'", (now(),)
+            ).fetchone()
+            if not root or db.execute("SELECT blocked FROM beta").fetchone()[0]:
+                return False
+            # После простоя один новый период от текущего времени, без начисления за пропущенные месяцы.
+            receipt = f"sandbox-{root['id']}-{root['due']}"
+            return self.settle(db, root, receipt, cycle=True)
+
+    def history(self, before=None):
+        if before is not None:
+            integer(before, 1, 2**63 - 1)
+        with self.store.tx() as db:
+            self.expire(db)
+            entries = db.execute(
+                """SELECT orders.rowid AS cursor,id,product,stars,days,volume,created,
+                    status,provider,paid,refunded,starts,ends,intent,series,renew,due,version,
+                    (precheckout IS NOT NULL AND status='pending') AS awaiting_receipt
+                FROM orders JOIN payment_terms USING(id)
+                WHERE orders.rowid<? ORDER BY orders.rowid DESC LIMIT 21""",
+                (before or 2**63 - 1,),
+            ).fetchall()
+            items = [dict(r) for r in entries[:20]]
+            return dict(
+                items=items, next=items[-1]["cursor"] if len(entries) > 20 else None, currency="XTR"
+            )
+
+    def cancel(self, key):
+        with self.store.tx() as db:
+            if not db.execute(
+                """UPDATE orders SET status='cancelled' WHERE id=? AND status='pending'
+                  AND id IN (SELECT id FROM payment_terms WHERE precheckout IS NULL)""",
+                (key,),
+            ).rowcount:
+                raise ApiError(
+                    "order_closed", "Счёт уже закрыт или ожидает подтверждения Telegram.", 409
+                )
+
+    def refund(self, db, order, actor):
+        if order["status"] == "refunded":
+            return False
+        if order["status"] != "paid":
+            raise ApiError("not_paid", "Возврат доступен только для оплаченного заказа.", 409)
+        stamp = now()
+        if order["volume"]:
+            if not db.execute(
+                "DELETE FROM grants WHERE receipt=? AND bytes=?",
+                (order["receipt"], order["volume"]),
+            ).rowcount:
+                raise ApiError("grant_missing", "Начисление не найдено. Проверьте квитанцию.", 409)
+            self.update_capacity(db)
+        else:
+            if order["starts"] is None:
+                raise ApiError("legacy_order", "У старого платежа нет точных границ периода.", 409)
+            # Убираем лишь неиспользованный остаток. Позднейшие покупки и подарок сохраняют длительность.
+            remaining = max(0, order["ends"] - max(stamp, order["starts"]))
+            if remaining:
+                db.execute("UPDATE beta SET expires=max(0,expires-?),expiry_notice=0", (remaining,))
+                db.execute(
+                    """UPDATE payment_terms SET starts=starts-?,ends=ends-?
+                    WHERE starts>=? AND refunded IS NULL AND id!=?""",
+                    (remaining, remaining, order["ends"], order["id"]),
+                )
+        if order["series"]:
+            db.execute("UPDATE payment_terms SET renew=0 WHERE id=?", (order["series"],))
+        db.execute("UPDATE orders SET status='refunded' WHERE id=?", (order["id"],))
+        db.execute("UPDATE payment_terms SET refunded=? WHERE id=?", (stamp, order["id"]))
+        audit(db, actor, "refund", order["id"])
+        notice(db, f"Тестовый возврат · {order['stars']} XTR. Данные не удалены.")
+        return True
 
     def manage(self, actor, p):
         op = p["op"]
@@ -244,12 +504,24 @@ class Account:
                     db.execute(
                         "UPDATE beta SET expires=max(0,expires+?),expiry_notice=0", (value * DAY,)
                     )
+                    db.execute("""UPDATE payment_terms SET ends=min(ends,(SELECT expires FROM beta)),
+                                  starts=min(starts,(SELECT expires FROM beta))
+                                  WHERE ends IS NOT NULL AND refunded IS NULL""")
             elif op == "space":
                 volume = integer(value, 1, 5000) * 1_000_000
                 db.execute(
                     "INSERT INTO grants VALUES(?,?,0,'admin')", ("admin-" + p["request"], volume)
                 )
-                db.execute("UPDATE profile SET blocked=0")
+                self.update_capacity(db)
+                key = secrets.token_hex(16)
+                db.execute(
+                    "INSERT INTO orders VALUES(?,'admin',0,0,?,?,'granted',?,?,0)",
+                    (key, volume, now(), "admin-" + p["request"], self.store.plan.version),
+                )
+                db.execute(
+                    "INSERT INTO payment_terms(id,provider,paid,intent) VALUES(?,'admin',?,'grant')",
+                    (key, now()),
+                )
             else:
                 raise ValueError
             audit(db, actor, op, value)

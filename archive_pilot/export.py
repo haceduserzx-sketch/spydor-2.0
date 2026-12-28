@@ -7,6 +7,7 @@ import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from hashlib import sha256
+from html import escape
 from types import SimpleNamespace
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
@@ -42,6 +43,7 @@ def view(row):
         edit_history=json.dumps(m.get("versions", [])),
         reactions_json=json.dumps(extra.get("reactions", {})),
         reply_to_msg_id=extra.get("reply"),
+        sticker_emoji=extra.get("sticker_emoji"),
         forward_json=json.dumps(extra.get("forward")) if extra.get("forward") else None,
         created_at=datetime.fromtimestamp(m["sent"], timezone.utc),
         outgoing=m["outgoing"],
@@ -113,9 +115,19 @@ def pack(
                             embed["__avatar__" + str(m.sender_id)] = m.avatar
                         if m.thumb:
                             embed["__sticker_thumb__" + str(m.msg_id)] = m.thumb
-                    html = build_html_export(title, batch, store.owner, embed_map=embed)
+                    name = meta.get("chat_title") or f"Чат {current}"
+                    html = build_html_export(
+                        name,
+                        batch,
+                        store.owner,
+                        embed_map=embed,
+                        part=len(links) + 1,
+                        group=current < 0,
+                    )
                     put(path, html.encode())
-                links.append(f'<li><a href="{path}">{title} ({len(batch)})</a></li>')
+                links.append(
+                    f'<li><a href="{path}">{escape(title)} <span>{len(batch)}</span></a></li>'
+                )
                 batch.clear()
 
             starts = iter(meta.get("page_starts", []))
@@ -163,11 +175,17 @@ def pack(
             put(
                 "index.html",
                 (
-                    '<!doctype html><meta charset="utf-8"><title>Архив</title>'
-                    f"<h1>Spydor · {total} сообщений</h1><p>Оригиналы во вложенной папке media, если выбраны и доступны. "
-                    f"Недоступные файлы: {len(meta.get('missing', {}))}.</p><ol>"
+                    '<!doctype html><html lang="ru"><meta charset="utf-8"><title>Архив · Spydor</title>'
+                    '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+                    "<style>html{color-scheme:dark;background:#060608;color:white;font:16px/1.45 -apple-system,Arial,sans-serif}"
+                    "body{margin:0 auto;max-width:680px;padding:max(32px,env(safe-area-inset-top)) 18px;background:radial-gradient(ellipse at 40% 0%,#8d47e738,transparent 70%)}"
+                    "h1{font-size:30px;letter-spacing:-.7px}b,span{color:#aab9ff}p{color:#b0adbc}ol{list-style:none;padding:0}"
+                    "a{color:inherit;text-decoration:none;background:#ffffff0d;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 18px;border:1px solid #fff1;margin:7px 0;border-radius:20px}"
+                    "a:hover{background:#ffffff18}</style><b>Spydor · Офлайн-архив</b>"
+                    f"<h1>Сообщения · {total}</h1><p>Вложения находятся в папке media, если они были выбраны и доступны. "
+                    f"Недоступных файлов — {len(meta.get('missing', {}))}.</p><ol>"
                     + "".join(links)
-                    + "</ol>"
+                    + "</ol></html>"
                 ).encode(),
             )
             meta.update(owner=store.owner, messages=total, files=files)
@@ -497,7 +515,7 @@ async def _stage_history(
                     items.append((message.mid, body))
                 store.plan.space(store.root, size + 65536)
                 await asyncio.to_thread(db.executemany, "INSERT INTO rows VALUES(?,?)", items)
-            await check_chat(client, cid, linked=linked)
+            chat_info = await check_chat(client, cid, linked=linked)
             if ids and not count:
                 raise PermissionError("Нет доступных сообщений из выбранных")
             if isinstance(destination, Vault) and mode == "media" and not media_size:
@@ -505,6 +523,7 @@ async def _stage_history(
             meta = dict(
                 type="history",
                 chat=cid,
+                chat_title=chat_info.get("title", ""),
                 start=start,
                 end=end,
                 skipped=skipped,

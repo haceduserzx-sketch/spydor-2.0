@@ -196,7 +196,8 @@ async def run(args):
             check_tls(args.cert, args.key, handshake=check_stand)
         except (ssl.SSLError, OSError):
             raise SetupError("Проверьте внутренний сертификат, ключ и SAN localhost") from None
-    base = home() / "closed-beta"
+    test_dc = getattr(args, "stars_test", False)
+    base = home() / ("closed-beta-testdc" if test_dc else "closed-beta")
     disk = next(p for p in (base, *base.parents) if p.is_dir())
     plan.space(disk, 5_000_000 * len(roster.scopes))
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
@@ -209,6 +210,7 @@ async def run(args):
     if args.check or check_stand:
         print(
             f"Профилей {len(roster.scopes)}, разрешённых связей {sum(map(len, roster.scopes.values()))}, "
+            f"Stars {'Telegram Test DC' if test_dc else 'локально'}, "
             f"квота {plan.base} байт, резерв {plan.reserve + plan.shared_margin} байт. "
             f"Разработчик {'включён' if roster.developer_mode else 'выключен'}. "
             f"Привязка 127.0.0.1:{args.port}. "
@@ -237,7 +239,8 @@ async def run(args):
                     api_id=credentials.api_id,
                     api_hash=credentials.api_hash,
                     password=credentials.db_keys[uid],
-                ),
+                )
+                | {"use_test_dc": test_dc},
                 uid,
                 interactive=interactive,
             )
@@ -250,8 +253,10 @@ async def run(args):
                     api.basic_group_chats[chat["type"]["basic_group_id"]] = cid
             profiles[uid] = (api, store)
         portal = Portal(roster, profiles, credentials.bot_token, temp)
-        del credentials
         stack.callback(portal.close)
+        if test_dc:
+            stack.enter_context(portal.billing.polling(credentials.bot_token))
+        del credentials
         for uid, (api, store) in profiles.items():
             api.handler = updates(portal, uid)
         with serve(
@@ -269,6 +274,11 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description="Закрытая бета Spydor")
     parser.add_argument("--roster", type=Path, required=True)
+    parser.add_argument(
+        "--stars-test",
+        action="store_true",
+        help="Отдельная тестовая сеть TDLib и Bot API /test/ для Stars",
+    )
     parser.add_argument(
         "--config", type=Path, default=Path(__file__).resolve().parent.parent / "pilot.toml"
     )

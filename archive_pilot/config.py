@@ -29,11 +29,15 @@ class Plan:
     part: int
     max_pages: int
     shared_margin: int = 0
+    month_stars: int = 75
+    quarter_stars: int = 202
+    year_stars: int = 765
 
     @classmethod
     def load(cls, path):
         p = tomllib.loads(Path(path).read_text("utf-8"))["plan"]
         warnings = tuple(p["warning_percent"])
+        prices = (p.get("month_stars", 75), p.get("quarter_stars", 202), p.get("year_stars", 765))
         if (
             not warnings
             or tuple(sorted(set(warnings))) != warnings
@@ -43,7 +47,8 @@ class Plan:
             or not 1 <= p["page_messages"] <= 500
             or not 1 <= p["max_history_pages"] <= 5000
             or type(p["extra_stars"]) is not int
-            or p["extra_stars"] < 0
+            or not 0 <= p["extra_stars"] <= 10000
+            or any(type(price) is not int or not 1 <= price <= 10000 for price in prices)
         ):
             raise ValueError("Неверные ограничения тарифа")
         return cls(
@@ -58,6 +63,7 @@ class Plan:
             p["page_messages"],
             p["max_history_pages"],
             gb(p.get("shared_margin_gb", "0.25")),
+            *prices,
         )
 
     def space(self, path, need=0):

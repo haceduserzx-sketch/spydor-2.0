@@ -64,6 +64,7 @@ def details(raw):
     forward = (raw.get("forward_info") or {}).get("origin") or {}
     result = dict(
         entities=entities(fmt),
+        sticker_emoji=(content.get("sticker") or {}).get("emoji"),
         reactions=reactions(raw.get("interaction_info")),
         reply=reply.get("message_id")
         if reply.get("chat_id", raw["chat_id"]) in (0, raw["chat_id"])
@@ -91,6 +92,7 @@ def display(m):
         sender=m.sender,
         edited=m.edited,
         reply=extra.get("reply"),
+        sticker_emoji=extra.get("sticker_emoji"),
     )
 
 
