@@ -219,15 +219,33 @@ window.SpydorBeta = (() => {
       if(current())return payments();
       return;
     }
-    const here=sheet("Проверяем платёж",node("p","Ожидаем подтверждения тестового Bot API."),historyLink());
+    const waiting="Ожидаем подтверждения тестового Bot API.";
+    const status=node("p",waiting);
+    status.setAttribute("role","status");
+    const here=sheet("Проверяем платёж",status,historyLink());
     for(let n=0;n<12&&here===page&&panel.open;n++){
       await new Promise(resolve=>setTimeout(resolve,900));
       if(here!==page||!panel.open)return;
-      const data=await api("payments");
-      if(here!==page||!panel.open)return;
-      if(data.items.some(r=>r.id===q.id&&r.status==="paid"))return profile();
+      try{
+        const data=await api("payments");
+        if(here!==page||!panel.open)return;
+        const entry=data.items.find(r=>r.id===q.id);
+        if(entry?.status==="paid"){
+          await profile();
+          return;
+        }
+        if(entry&&entry.status!=="pending"){
+          await payments();
+          return;
+        }
+        status.textContent=waiting;
+      }catch{
+        // Запрашиваем только состояние. Повторно открывать счёт здесь нельзя.
+        if(here!==page||!panel.open)return;
+        status.textContent="Не удалось обновить статус. Повторяем проверку. Не оплачивайте заказ повторно.";
+      }
     }
-    if(here===page&&panel.open)content.append(node("small","Подтверждение ещё не поступило. Проверьте историю позже."));
+    if(here===page&&panel.open)status.textContent="Статус платежа пока неизвестен. Проверьте историю позже. Не оплачивайте заказ повторно.";
   }
   async function purchase(product,recurring=false){
     const current=sameSheet();

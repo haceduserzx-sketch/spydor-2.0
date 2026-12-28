@@ -54,7 +54,7 @@ async function run(){
       };
       await context.route("**/*",route=>{
         const current=route.request().url();
-        if(current.startsWith("https://telegram.org/js/telegram-web-app.js"))return route.fulfill({contentType:"text/javascript",body:'window.Telegram={WebApp:{ready(){},isVersionAtLeast(){return true},openInvoice(url,cb){window.testInvoice=url;cb("paid")},initData:'+JSON.stringify(auth)+'}}'});
+        if(current.startsWith("https://telegram.org/js/telegram-web-app.js"))return route.fulfill({contentType:"text/javascript",body:'window.invoiceCalls=0;window.Telegram={WebApp:{ready(){},isVersionAtLeast(){return true},openInvoice(url,cb){window.testInvoice=url;window.invoiceCalls++;cb("paid")},initData:'+JSON.stringify(auth)+'}}'});
         if(current.startsWith(origin+"/")||current.startsWith("file:"))return route.continue();
         errors.push("external request");return route.abort();
       });
@@ -323,14 +323,28 @@ async function run(){
           await page.goto(origin+"/");
           await page.locator("#storageButton").click();
           const action=label=>page.locator("#sheet button").filter({hasText:label}).first().click();
+          let polls=0,quotes=0;
+          await page.route("**/select",route=>{
+            const op=route.request().postDataJSON().action;
+            if(op==="quote")quotes++;
+            if(op==="payments"&&++polls===1){
+              return route.fulfill({status:503,contentType:"application/json",body:'{"status":"error"}'});
+            }
+            return route.fallback();
+          });
           await action("500 МБ");
           await action("Открыть тестовый счёт");
           await page.getByText("Проверяем платёж",{exact:true}).waitFor();
           assert.equal(await page.evaluate(()=>window.testInvoice),"https://t.me/$synthetic");
           assert.equal(await fixture("approve"),"1000000000");
+          await page.getByText(/Повторяем проверку/).waitFor();
+          assert.match(await page.locator("#quota").innerText(),/1 ГБ/);
           assert.equal(await fixture("settle"),"1500000000");
           assert.equal(await fixture("settle"),"1500000000");
           await page.locator("#sheet .vaultCard").waitFor();
+          assert.ok(polls>=2);
+          assert.equal(quotes,1);
+          assert.equal(await page.evaluate(()=>window.invoiceCalls),1);
           assert.match((await page.locator("#quota").innerText()).replace(/\s/g,""),/1500МБ/);
           await snap("testdc");
           await action("История платежей");
